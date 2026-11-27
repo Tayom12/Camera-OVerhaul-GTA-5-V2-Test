@@ -1,6 +1,12 @@
 // Camera Overhaul - GTA V (Script Hook V)
+//
+// How it works: a script camera copies the normal gameplay camera every frame
+// (position, rotation, FOV) and the effects are added on top of that copy.
+// The game's own camera is never written to, so it can't drift, fight you,
+// or lose its sprint / view transitions.
+//
 //  - Smoothing : 1st + 3rd person, on foot + in vehicles
-//  - Sway      : 1st + 3rd person, on foot only (slow wobble using the game's own shake system)
+//  - Sway      : 1st + 3rd person, on foot + in vehicles (left/right + up/down only, no tilt)
 //  - Bobbing   : 1st person, on foot only
 // Menu: F10. Numpad: 8/2 select, 4/6 intensity -/+5, -/+ (num) +/-1, 5 on/off, 0 save.
 
@@ -16,26 +22,29 @@
 
 // ---------------------------------------------------------------- natives
 namespace N {
-    inline Ped   PlayerPed()            { return invoke<Ped>(0xD80958FC74E988A6ULL); }
+    inline Ped    PlayerPed()           { return invoke<Ped>(0xD80958FC74E988A6ULL); }
     inline Player PlayerId()            { return invoke<Player>(0x4F8644AF03D0E0D6ULL); }
-    inline float FrameTime()            { return invoke<float>(0x15C40837039FFAF7ULL); }
-    inline BOOL  PauseMenu()            { return invoke<BOOL>(0xB0034A223497FFCBULL); }
-    inline BOOL  CamRendering()         { return CAM::IS_GAMEPLAY_CAM_RENDERING(); }
-    inline BOOL  InVehicle(Ped p)       { return invoke<BOOL>(0x997ABD671D25CA0BULL, p, 0); }
-    inline BOOL  Ragdoll(Ped p)         { return invoke<BOOL>(0x47E4E977581C5B55ULL, p); }
-    inline BOOL  Falling(Ped p)         { return invoke<BOOL>(0xFB92A102F1C4DFA3ULL, p); }
-    inline BOOL  FreeAiming(Player p)   { return invoke<BOOL>(0x2E397FD2ECD37C87ULL, p); }
-    inline float Speed(Entity e)        { return invoke<float>(0xD5037BA82E12416FULL, e); }
-    inline int   PedCamView()           { return CAM::GET_FOLLOW_PED_CAM_VIEW_MODE(); }
-    inline int   VehCamView()           { return CAM::GET_FOLLOW_VEHICLE_CAM_VIEW_MODE(); }
+    inline float  FrameTime()           { return invoke<float>(0x15C40837039FFAF7ULL); }
+    inline BOOL   PauseMenu()           { return invoke<BOOL>(0xB0034A223497FFCBULL); }
+    inline BOOL   InVehicle(Ped p)      { return invoke<BOOL>(0x997ABD671D25CA0BULL, p, 0); }
+    inline BOOL   Ragdoll(Ped p)        { return invoke<BOOL>(0x47E4E977581C5B55ULL, p); }
+    inline BOOL   Falling(Ped p)        { return invoke<BOOL>(0xFB92A102F1C4DFA3ULL, p); }
+    inline BOOL   FreeAiming(Player p)  { return invoke<BOOL>(0x2E397FD2ECD37C87ULL, p); }
+    inline float  Speed(Entity e)       { return invoke<float>(0xD5037BA82E12416FULL, e); }
+
+    inline BOOL   PlayerDead(Player p)  { return PLAYER::IS_PLAYER_DEAD(p); }
+    inline BOOL   Cutscene()            { return CUTSCENE::IS_CUTSCENE_ACTIVE(); }
+    inline Vehicle VehicleOf(Ped p)     { return PED::GET_VEHICLE_PED_IS_IN(p, FALSE); }
+    inline Vector3 Coords(Entity e)     { return ENTITY::GET_ENTITY_COORDS(e, TRUE); }
+
+    inline BOOL   GameplayCamRendering(){ return CAM::IS_GAMEPLAY_CAM_RENDERING(); }
+    inline Cam    RenderingCam()        { return CAM::GET_RENDERING_CAM(); }
+    inline int    PedCamView()          { return CAM::GET_FOLLOW_PED_CAM_VIEW_MODE(); }
+    inline int    VehCamView()          { return CAM::GET_FOLLOW_VEHICLE_CAM_VIEW_MODE(); }
+    inline Vector3 CamPos()             { return CAM::GET_GAMEPLAY_CAM_COORD(); }
     inline Vector3 CamRot()             { return CAM::GET_GAMEPLAY_CAM_ROT(2); }
-    inline float RelHeading()           { return CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING(); }
-    inline float RelPitch()             { return CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH(); }
-    inline void  SetRelHeading(float h) { CAM::SET_GAMEPLAY_CAM_RELATIVE_HEADING(h); }
-    inline void  SetRelPitch(float p)   { CAM::SET_GAMEPLAY_CAM_RELATIVE_PITCH(p, 1.0f); }
-    inline void  ShakeStart(char* t, float a) { CAM::SHAKE_GAMEPLAY_CAM(t, a); }
-    inline void  ShakeAmp(float a)      { CAM::SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(a); }
-    inline void  ShakeStop()            { CAM::STOP_GAMEPLAY_CAM_SHAKING(TRUE); }
+    inline float  CamFov()              { return CAM::GET_GAMEPLAY_CAM_FOV(); }
+
     inline void  DrawRect(float x, float y, float w, float h, int r, int g, int b, int a)
                                         { invoke<Void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a); }
     inline void  Text(const char* s, float x, float y, float scale, int r, int g, int b, int a = 255) {
@@ -58,17 +67,18 @@ static char    g_iniPath[MAX_PATH];
 static Effect  g_fx[FX_COUNT] = { {true, 40}, {true, 50}, {true, 40} };
 static const char* kSection[FX_COUNT] = { "Smoothing", "Sway", "HeadBobbing" };
 static const char* kName[FX_COUNT]    = { "Camera Smoothing", "Camera Sway", "Head Bobbing" };
-static const char* kScope[FX_COUNT]   = { "1st+3rd, foot+vehicle", "1st+3rd, foot", "1st person, foot" };
+static const char* kScope[FX_COUNT]   = { "1st+3rd, foot+vehicle", "1st+3rd, foot+vehicle", "1st person, foot" };
 
 static int   g_menuKey      = VK_F10;
 static float g_maxLagSec    = 0.30f;   // smoothing time constant per stage at 100% (2 stages)
-static int   g_smoothPitch  = 1;       // 0 = smooth left/right only
-static char  g_swayType[48] = "DRUNK_SHAKE";
-static float g_swayMaxAmp   = 1.00f;   // sway shake amplitude at 100%
-static float g_bobPitchDeg  = 0.45f;   // bobbing pitch amplitude at 100%
-static float g_bobHeadDeg   = 0.30f;   // bobbing heading amplitude at 100%
-static int   g_invHeading   = 0;
-static int   g_invPitch     = 0;
+static float g_swayYawDeg   = 2.20f;   // sway left/right size at 100%
+static float g_swayPitchDeg = 1.40f;   // sway up/down size at 100%
+static float g_bobPitchDeg  = 0.50f;
+static float g_bobHeadDeg   = 0.35f;
+static float g_bobVertM     = 0.020f;  // head moves up/down this many metres at 100%
+static int   g_fpScriptCam  = 1;       // 0 = leave first person completely untouched
+static float g_nearClipFP   = 0.05f;
+static float g_farClip      = 3000.f;
 
 static bool  g_menu = false;
 static int   g_sel  = 0;
@@ -85,18 +95,19 @@ static void LoadIni() {
         g_fx[i].pct = std::clamp((int)GetPrivateProfileIntA(kSection[i], "Intensity", g_fx[i].pct, g_iniPath), 0, 100);
     }
     auto f = [](const char* k, float d) {
-        char buf[32], def[32]; sprintf_s(def, "%.3f", d);
+        char buf[32], def[32]; sprintf_s(def, "%.4f", d);
         GetPrivateProfileStringA("Tuning", k, def, buf, 32, g_iniPath);
         return (float)atof(buf);
     };
-    g_maxLagSec   = f("SmoothingMaxLagSeconds", g_maxLagSec);
-    g_smoothPitch = GetPrivateProfileIntA("Tuning", "SmoothPitch", 1, g_iniPath);
-    g_swayMaxAmp  = f("SwayMaxAmplitude", g_swayMaxAmp);
-    GetPrivateProfileStringA("Tuning", "SwayShakeType", "DRUNK_SHAKE", g_swayType, 48, g_iniPath);
-    g_bobPitchDeg = f("BobPitchDegrees", g_bobPitchDeg);
-    g_bobHeadDeg  = f("BobHeadingDegrees", g_bobHeadDeg);
-    g_invHeading  = GetPrivateProfileIntA("Tuning", "InvertHeadingCorrection", 0, g_iniPath);
-    g_invPitch    = GetPrivateProfileIntA("Tuning", "InvertPitchCorrection", 0, g_iniPath);
+    g_maxLagSec    = f("SmoothingMaxLagSeconds", g_maxLagSec);
+    g_swayYawDeg   = f("SwayYawDegrees", g_swayYawDeg);
+    g_swayPitchDeg = f("SwayPitchDegrees", g_swayPitchDeg);
+    g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
+    g_bobHeadDeg   = f("BobHeadingDegrees", g_bobHeadDeg);
+    g_bobVertM     = f("BobVerticalMeters", g_bobVertM);
+    g_nearClipFP   = f("ScriptCamNearClipFirstPerson", g_nearClipFP);
+    g_farClip      = f("ScriptCamFarClip", g_farClip);
+    g_fpScriptCam  = GetPrivateProfileIntA("Tuning", "FirstPersonEffects", 1, g_iniPath);
 }
 
 static void SaveIni() {
@@ -129,147 +140,145 @@ static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
     }
 }
 
-// ---------------------------------------------------------------- effects
-static const float PI2 = 6.2831853f;
+// ---------------------------------------------------------------- math
+static const float PI2  = 6.2831853f;
+static const float DEG  = 0.017453293f;
 static float Wrap180(float a) { while (a > 180.f) a -= 360.f; while (a < -180.f) a += 360.f; return a; }
 
-// smoothing state
-static bool  g_havePrev = false;
-static float g_expYaw, g_expPitch;          // camera rotation we expect next frame
-static float g_holdYaw, g_holdPitch;        // input withheld by smoothing, stage 1
-static float g_hold2Yaw, g_hold2Pitch;      // stage 2 (heavy feel)
-static float g_carryYaw, g_carryPitch;      // tiny corrections not yet written
-static float g_cooldown = 0.f;              // seconds during which we leave the camera alone
-// bobbing state
-static float g_bobPhase, g_bobAmp, g_prevBobP, g_prevBobH;
-// sway state
-static float g_swayAmp;
-static bool  g_shaking = false;
-// view / movement state (to detect camera transitions)
-static bool  g_stateInit = false, g_prevFp = false, g_prevVeh = false, g_prevSprint = false, g_sprinting = false;
+struct V3 { float x, y, z; };
+static V3 RotZ(V3 v, float deg) { float c = cosf(deg * DEG), s = sinf(deg * DEG); return { v.x * c - v.y * s, v.x * s + v.y * c, v.z }; }
+static V3 RotX(V3 v, float deg) { float c = cosf(deg * DEG), s = sinf(deg * DEG); return { v.x, v.y * c - v.z * s, v.y * s + v.z * c }; }
 
-static void StopSway() { if (g_shaking) { N::ShakeStop(); g_shaking = false; } g_swayAmp = 0.f; }
+// ---------------------------------------------------------------- effects
+static Cam   g_cam = 0;
+static bool  g_camOn = false;
 
-static void ResetSmoothing() {
-    g_havePrev = false;
-    g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
-    g_carryYaw = g_carryPitch = 0.f;
-}
+static bool  g_have = false;                 // filter initialised
+static float g_a1Yaw, g_a1Pitch, g_a2Yaw, g_a2Pitch;   // two smoothing stages
+static float g_prevTYaw, g_prevTPitch; static V3 g_prevTPos;
+static float g_bobPhase, g_bobAmp;
+static float g_swayPhase1, g_swayPhase2, g_swayAmp;
+static float g_aimBlend = 0.f;               // 0 = normal, 1 = aiming (effects fully faded)
 
-static void ResetAll() {
-    ResetSmoothing();
-    g_prevBobP = g_prevBobH = 0.f;
-    g_bobAmp = 0.f;
-    StopSway();
-    g_cooldown = 0.f;
-    g_stateInit = false;
+static void ReleaseCam() {
+    if (g_camOn) {
+        CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
+        CAM::SET_CAM_ACTIVE(g_cam, FALSE);
+        g_camOn = false;
+    }
+    g_have = false;
 }
 
 static void Update() {
     float dt = std::min(N::FrameTime(), 0.1f);
     if (dt <= 0.f) return;
+    if (N::PauseMenu()) return;
 
-    if (!N::CamRendering() || N::PauseMenu()) { ResetAll(); return; }
+    Player pl = N::PlayerId();
+    Ped ped   = N::PlayerPed();
 
-    Ped ped = N::PlayerPed();
+    // somebody else (cutscene, mission camera, character switch) owns the screen: stay out of the way
+    bool ours = g_camOn && N::RenderingCam() == g_cam;
+    if (!N::GameplayCamRendering() && !ours) { g_camOn = false; g_have = false; return; }
+    if (N::PlayerDead(pl) || N::Cutscene()) { ReleaseCam(); return; }
+
     bool inVeh   = N::InVehicle(ped) != 0;
     bool ragdoll = N::Ragdoll(ped) != 0;
     bool fp      = inVeh ? (N::VehCamView() == 4) : (N::PedCamView() == 4);
-    bool aiming  = N::FreeAiming(N::PlayerId()) != 0;
-    float speed  = N::Speed(ped);
-    float sf     = std::clamp(speed / 6.5f, 0.f, 1.f);   // 0 idle .. 1 sprint
+    bool aiming  = N::FreeAiming(pl) != 0;
+    Vehicle veh  = inVeh ? N::VehicleOf(ped) : 0;
+    float speed  = N::Speed(inVeh && veh ? (Entity)veh : (Entity)ped);
+    float sf     = std::clamp(speed / (inVeh ? 28.f : 6.5f), 0.f, 1.f);   // 0 idle .. 1 fast
 
-    // sprint state with hysteresis (third person on foot pulls the camera back while sprinting)
-    if (!g_sprinting && speed > 6.0f) g_sprinting = true;
-    if (g_sprinting && speed < 5.0f)  g_sprinting = false;
-    bool sprintTP = g_sprinting && !inVeh && !fp;
-
-    // leave the camera alone while the game transitions (view change, vehicle in/out, sprint start/stop)
-    if (g_stateInit) {
-        if (fp != g_prevFp || inVeh != g_prevVeh) { ResetSmoothing(); g_cooldown = 1.2f; }
-        else if (sprintTP != g_prevSprint)        { ResetSmoothing(); g_cooldown = std::max(g_cooldown, 1.2f); }
-    }
-    g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_stateInit = true;
-    if (g_cooldown > 0.f) g_cooldown -= dt;
-
-    // ---- sway: the game's own slow wobble shake (on foot, 1st + 3rd) ----
-    const Effect& sw = g_fx[FX_SWAY];
-    if (sw.on && sw.pct > 0 && !inVeh && !ragdoll) {
-        g_swayAmp += ((0.5f + 0.5f * sf) - g_swayAmp) * std::min(1.f, dt * 3.f);
-        float amp = (sw.pct / 100.f) * g_swayMaxAmp * g_swayAmp;
-        if (!g_shaking) { N::ShakeStart(g_swayType, amp); g_shaking = true; }
-        N::ShakeAmp(amp);
-    } else StopSway();
-
-    // ---- head bobbing value (1st person, on foot) ----
-    const Effect& bo = g_fx[FX_BOB];
-    bool bobWant = bo.on && bo.pct > 0 && !inVeh && fp && !ragdoll &&
-                   !N::Falling(ped) && !aiming;
-    g_bobAmp += ((bobWant ? sf : 0.f) - g_bobAmp) * std::min(1.f, dt * 8.f);
-    if (g_bobAmp < 0.002f) g_bobAmp = 0.f;
-    g_bobPhase += dt * (1.4f + 1.4f * sf) * PI2;
-    if (g_bobPhase > PI2) g_bobPhase -= PI2;
-    float k    = bo.pct / 100.f;
-    float bobP = sinf(2.f * g_bobPhase) * g_bobPitchDeg * k * g_bobAmp;
-    float bobH = sinf(g_bobPhase)       * g_bobHeadDeg  * k * g_bobAmp;
-
-    // ---- smoothing (+ bobbing) as a rotation correction ----
     const Effect& sm = g_fx[FX_SMOOTH];
-    bool smoothActive = sm.on && sm.pct > 0 && g_cooldown <= 0.f && !aiming && !ragdoll;
+    const Effect& sw = g_fx[FX_SWAY];
+    const Effect& bo = g_fx[FX_BOB];
+    bool smoothOn = sm.on && sm.pct > 0;
+    bool swayOn   = sw.on && sw.pct > 0 && !ragdoll;
+    bool bobOn    = bo.on && bo.pct > 0 && !inVeh && fp && !ragdoll && !N::Falling(ped);
+    bool fpBlocked = fp && !g_fpScriptCam;
 
-    Vector3 rot = N::CamRot();
-    float yaw = rot.z, pitch = rot.x;
+    // fade everything out while aiming so aim and crosshair always match the real camera
+    g_aimBlend += ((aiming ? 1.f : 0.f) - g_aimBlend) * std::min(1.f, dt * 10.f);
+    float eff = 1.f - g_aimBlend;
 
-    float dYaw = 0.f, dPitch = 0.f;                        // player/game camera movement this frame
-    if (g_havePrev) {
-        dYaw = Wrap180(yaw - g_expYaw);
-        dPitch = pitch - g_expPitch;
-        if (fabsf(dYaw) > 30.f || fabsf(dPitch) > 30.f) {  // look-behind / cut / teleport: don't touch
-            ResetSmoothing(); g_cooldown = std::max(g_cooldown, 0.5f);
-            dYaw = dPitch = 0.f; smoothActive = false;
-        }
-    }
-
-    float corrYaw = 0.f, corrPitch = 0.f;
-    if (smoothActive) {
-        float kk    = sm.pct / 100.f;
-        float tau   = powf(kk, 1.6f) * g_maxLagSec + 0.001f;
-        float alpha = 1.f - expf(-dt / tau);
-        float inP   = g_smoothPitch ? dPitch : 0.f;
-        g_holdYaw += dYaw; g_holdPitch += inP;
-        float r1Y = g_holdYaw * alpha, r1P = g_holdPitch * alpha;
-        g_holdYaw -= r1Y; g_holdPitch -= r1P;
-        g_hold2Yaw += r1Y; g_hold2Pitch += r1P;
-        float r2Y = g_hold2Yaw * alpha, r2P = g_hold2Pitch * alpha;
-        g_hold2Yaw -= r2Y; g_hold2Pitch -= r2P;
-        corrYaw = r2Y - dYaw; corrPitch = r2P - inP;
-    } else {                                               // smoothing off: release anything withheld
-        corrYaw = g_holdYaw + g_hold2Yaw; corrPitch = g_holdPitch + g_hold2Pitch;
-        g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
-    }
-    corrYaw   += bobH - g_prevBobH;
-    corrPitch += bobP - g_prevBobP;
-    g_prevBobH = bobH; g_prevBobP = bobP;
-
-    float cY = corrYaw + g_carryYaw, cP = corrPitch + g_carryPitch;
-    if (g_cooldown > 0.f) {                                // transition running: no writes
-        g_carryYaw = g_carryPitch = 0.f;
-        g_expYaw = yaw; g_expPitch = pitch; g_havePrev = false;
+    if (!(smoothOn || swayOn || bobOn) || fpBlocked || (aiming && g_aimBlend > 0.99f)) {
+        ReleaseCam();
+        g_swayAmp = g_bobAmp = 0.f;
         return;
     }
-    if (fabsf(cY) > 0.002f || fabsf(cP) > 0.002f) {        // only touch the camera when needed
-        float sy = g_invHeading ? -cY : cY;
-        float sp = g_invPitch   ? -cP : cP;
-        N::SetRelHeading(Wrap180(N::RelHeading() + sy));
-        N::SetRelPitch(std::clamp(N::RelPitch() + sp, -89.f, 89.f));
-        g_expYaw   = Wrap180(yaw + cY);
-        g_expPitch = std::clamp(pitch + cP, -89.f, 89.f);
-        g_carryYaw = g_carryPitch = 0.f;
-    } else {
-        g_expYaw = yaw; g_expPitch = pitch;
-        g_carryYaw = cY; g_carryPitch = cP;
+
+    // ---- the real gameplay camera (this is the target we copy) ----
+    Vector3 tp3 = N::CamPos();
+    Vector3 tr3 = N::CamRot();
+    V3    tPos  = { tp3.x, tp3.y, tp3.z };
+    float tYaw = tr3.z, tPitch = tr3.x, tRoll = tr3.y;
+    float fov  = N::CamFov();
+
+    // big jumps (look behind, teleport, vehicle enter, cuts): snap instead of gliding
+    if (g_have) {
+        float dy = fabsf(Wrap180(tYaw - g_prevTYaw)), dp = fabsf(tPitch - g_prevTPitch);
+        float ddx = tPos.x - g_prevTPos.x, ddy = tPos.y - g_prevTPos.y, ddz = tPos.z - g_prevTPos.z;
+        if (dy > 50.f || dp > 40.f || ddx * ddx + ddy * ddy + ddz * ddz > 16.f) g_have = false;
     }
-    g_havePrev = true;
+    g_prevTYaw = tYaw; g_prevTPitch = tPitch; g_prevTPos = tPos;
+    if (!g_have) { g_a1Yaw = g_a2Yaw = tYaw; g_a1Pitch = g_a2Pitch = tPitch; g_have = true; }
+
+    // ---- smoothing: two cascaded low-pass stages on the camera rotation ----
+    float lag   = smoothOn ? powf(sm.pct / 100.f, 1.6f) * g_maxLagSec * eff : 0.f;
+    float alpha = 1.f - expf(-dt / (lag + 0.0005f));
+    g_a1Yaw   = Wrap180(g_a1Yaw + Wrap180(tYaw - g_a1Yaw) * alpha);
+    g_a2Yaw   = Wrap180(g_a2Yaw + Wrap180(g_a1Yaw - g_a2Yaw) * alpha);
+    g_a1Pitch += (tPitch - g_a1Pitch) * alpha;
+    g_a2Pitch += (g_a1Pitch - g_a2Pitch) * alpha;
+
+    // ---- sway: slow left/right + up/down drift, never any tilt ----
+    g_swayAmp += ((swayOn ? (0.5f + 0.5f * sf) : 0.f) - g_swayAmp) * std::min(1.f, dt * 3.f);
+    g_swayPhase1 = fmodf(g_swayPhase1 + dt * PI2 * (0.30f + 0.25f * sf), PI2 * 100.f);
+    g_swayPhase2 = fmodf(g_swayPhase2 + dt * PI2 * (0.47f + 0.35f * sf), PI2 * 100.f);
+    float sk    = sw.pct / 100.f * g_swayAmp * eff;
+    float swayY = (sinf(g_swayPhase1) * 0.6f + sinf(g_swayPhase2 * 0.53f + 1.3f) * 0.4f) * g_swayYawDeg   * sk;
+    float swayP = (sinf(g_swayPhase1 * 0.8f + 0.7f) * 0.6f + sinf(g_swayPhase2 * 0.37f) * 0.4f) * g_swayPitchDeg * sk;
+
+    // ---- head bobbing (1st person, on foot) ----
+    g_bobAmp += ((bobOn ? sf : 0.f) - g_bobAmp) * std::min(1.f, dt * 8.f);
+    g_bobPhase = fmodf(g_bobPhase + dt * (1.4f + 1.4f * sf) * PI2, PI2);
+    float bk   = bo.pct / 100.f * g_bobAmp * eff;
+    float bobP = sinf(2.f * g_bobPhase) * g_bobPitchDeg * bk;
+    float bobH = sinf(g_bobPhase)       * g_bobHeadDeg  * bk;
+    float bobZ = sinf(2.f * g_bobPhase + 0.6f) * g_bobVertM * bk;
+    float bobX = sinf(g_bobPhase)       * g_bobVertM * 0.5f * bk;
+
+    // ---- final camera ----
+    float yaw   = Wrap180(g_a2Yaw + swayY + bobH);
+    float pitch = std::clamp(g_a2Pitch + swayP + bobP, -89.f, 89.f);
+
+    V3 pos;
+    if (fp) {
+        // first person: eye position follows the real camera exactly, plus the bob
+        float c = cosf(tYaw * DEG), s = sinf(tYaw * DEG);       // right vector = (cos, sin, 0)
+        pos = { tPos.x + c * bobX, tPos.y + s * bobX, tPos.z + bobZ };
+    } else {
+        // third person: orbit around the character / vehicle so it stays centred on screen
+        Vector3 pv = N::Coords(inVeh && veh ? (Entity)veh : (Entity)ped);
+        V3 pivot = { pv.x, pv.y, pv.z + 0.6f };
+        V3 off   = { tPos.x - pivot.x, tPos.y - pivot.y, tPos.z - pivot.z };
+        V3 local = RotX(RotZ(off, -tYaw), -tPitch);
+        V3 o2    = RotZ(RotX(local, pitch), yaw);
+        pos = { pivot.x + o2.x, pivot.y + o2.y, pivot.z + o2.z };
+    }
+
+    if (!CAM::DOES_CAM_EXIST(g_cam)) g_cam = CAM::CREATE_CAM("DEFAULT_SCRIPTED_CAMERA", TRUE);
+    CAM::SET_CAM_COORD(g_cam, pos.x, pos.y, pos.z);
+    CAM::SET_CAM_ROT(g_cam, pitch, tRoll, yaw, 2);
+    CAM::SET_CAM_FOV(g_cam, fov);
+    CAM::SET_CAM_NEAR_CLIP(g_cam, fp ? g_nearClipFP : 0.15f);
+    CAM::SET_CAM_FAR_CLIP(g_cam, g_farClip);
+    if (!g_camOn) {
+        CAM::SET_CAM_ACTIVE(g_cam, TRUE);
+        CAM::RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE);
+        g_camOn = true;
+    }
 }
 
 // ---------------------------------------------------------------- menu
