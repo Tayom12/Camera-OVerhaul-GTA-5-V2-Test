@@ -6,8 +6,11 @@
 // Natives are called by hash through invoke<>, so only the SHV SDK's
 // main.h / natives.h / types.h are needed (works with any SDK version).
 
+#define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include "natives.h"
@@ -19,32 +22,29 @@ namespace N {
     inline Player PlayerId()            { return invoke<Player>(0x4F8644AF03D0E0D6ULL); }
     inline float FrameTime()            { return invoke<float>(0x15C40837039FFAF7ULL); }
     inline BOOL  PauseMenu()            { return invoke<BOOL>(0xB0034A223497FFCBULL); }
-    inline BOOL  CamRendering()         { return invoke<BOOL>(0x39B5D1B10383F0C8ULL); }
+    inline BOOL  CamRendering()         { return CAM::IS_GAMEPLAY_CAM_RENDERING(); }
     inline BOOL  InVehicle(Ped p)       { return invoke<BOOL>(0x997ABD671D25CA0BULL, p, 0); }
     inline BOOL  Ragdoll(Ped p)         { return invoke<BOOL>(0x47E4E977581C5B55ULL, p); }
     inline BOOL  Falling(Ped p)         { return invoke<BOOL>(0xFB92A102F1C4DFA3ULL, p); }
     inline BOOL  FreeAiming(Player p)   { return invoke<BOOL>(0x2E397FD2ECD37C87ULL, p); }
     inline float Speed(Entity e)        { return invoke<float>(0xD5037BA82E12416FULL, e); }
-    inline int   PedCamView()           { return invoke<int>(0x8D4D46230B2C353AULL); }
-    inline int   VehCamView()           { return invoke<int>(0xA4FF579AC0E3AAAEULL); }
-    inline Vector3 CamRot()             { return invoke<Vector3>(0x837765A25378F0BBULL, 2); }
-    inline float RelHeading()           { return invoke<float>(0x743607648ADD4587ULL); }
-    inline float RelPitch()             { return invoke<float>(0x3A6867B4845BEDA2ULL); }
-    inline void  SetRelHeading(float h) { invoke<void>(0xB4EC2312F4E5B1F1ULL, h); }
-    inline void  SetRelPitch(float p)   { invoke<void>(0x6D0858B8EDFD87B8ULL, p, 1.0f); }
-    inline void  ShakeCam(const char* t, float a) { invoke<void>(0xFD55E49555E017CFULL, t, a); }
-    inline void  ShakeAmp(float a)      { invoke<void>(0xA87E00932DB4D85DULL, a); }
-    inline void  StopShake(BOOL now)    { invoke<void>(0x0EF93E9F3D08C178ULL, now); }
+    inline int   PedCamView()           { return CAM::GET_FOLLOW_PED_CAM_VIEW_MODE(); }
+    inline int   VehCamView()           { return CAM::GET_FOLLOW_VEHICLE_CAM_VIEW_MODE(); }
+    inline Vector3 CamRot()             { return CAM::GET_GAMEPLAY_CAM_ROT(2); }
+    inline float RelHeading()           { return CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING(); }
+    inline float RelPitch()             { return CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH(); }
+    inline void  SetRelHeading(float h) { CAM::SET_GAMEPLAY_CAM_RELATIVE_HEADING(h); }
+    inline void  SetRelPitch(float p)   { CAM::SET_GAMEPLAY_CAM_RELATIVE_PITCH(p, 1.0f); }
     inline void  DrawRect(float x, float y, float w, float h, int r, int g, int b, int a)
-                                        { invoke<void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a); }
+                                        { invoke<Void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a); }
     inline void  Text(const char* s, float x, float y, float scale, int r, int g, int b, int a = 255) {
-        invoke<void>(0x66E0276CC5F6B9DAULL, 0);                  // font
-        invoke<void>(0x07C837F9A01C34C9ULL, 0.0f, scale);        // scale
-        invoke<void>(0xBE6B23FFA53FB442ULL, r, g, b, a);         // colour
-        invoke<void>(0x2513DFB0FB8400FEULL);                     // outline
-        invoke<void>(0x25FBB336DF1804CBULL, "STRING");           // begin text command
-        invoke<void>(0x6C188BE134E074AAULL, s);                  // add substring
-        invoke<void>(0xCD015E5BB0D96A57ULL, x, y, 0);            // end text command
+        invoke<Void>(0x66E0276CC5F6B9DAULL, 0);                  // font
+        invoke<Void>(0x07C837F9A01C34C9ULL, 0.0f, scale);        // scale
+        invoke<Void>(0xBE6B23FFA53FB442ULL, r, g, b, a);         // colour
+        invoke<Void>(0x2513DFB0FB8400FEULL);                     // outline
+        invoke<Void>(0x25FBB336DF1804CBULL, "STRING");           // begin text command
+        invoke<Void>(0x6C188BE134E074AAULL, s);                  // add substring
+        invoke<Void>(0xCD015E5BB0D96A57ULL, x, y, 0);            // end text command
     }
 }
 
