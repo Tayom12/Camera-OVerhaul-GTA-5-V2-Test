@@ -101,6 +101,7 @@ static float g_ownSwayYaw   = 2.20f, g_ownSwayPitch = 1.40f;
 static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
+static float g_writeEps     = 0.03f;   // compatible mode: smallest camera correction (degrees) that is written to the game
 static float g_blurMax      = 1.0f;    // cinematic mode: motion blur strength at 100%
 static float g_bobPitchDeg  = 0.30f;   // dip at every footstep at 100%
 static float g_bobHeadDeg   = 0.50f;   // lean toward the planted foot at 100%
@@ -144,6 +145,7 @@ static void LoadIni() {
     g_ownSwayYaw   = f("OwnSwayYawDegrees", g_ownSwayYaw);
     g_ownSwayPitch = f("OwnSwayPitchDegrees", g_ownSwayPitch);
     g_swayMaxAmp   = f("SwayMaxAmplitude", g_swayMaxAmp);
+    g_writeEps     = f("WriteThresholdDegrees", g_writeEps);
     g_blurMax      = f("MotionBlurMax", g_blurMax);
     g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
     g_bobHeadDeg   = f("BobHeadingDegrees", g_bobHeadDeg);
@@ -221,8 +223,7 @@ static float g_ownPhase1, g_ownPhase2, g_ownAmp;
 static float g_cooldown = 0.f;
 static bool  g_stateInit = false, g_prevFp = false, g_prevVeh = false, g_prevSprint = false;
 static bool  g_fpLike = false;
-static bool  g_prevViewFp = false;
-static float g_viewHold = 0.f;
+static int   g_prevView = -2;
 static Ped   g_lastPed = 0;
 static float g_shakeCheck = 0.f, g_swayAmp = 0.f;
 static bool  g_shaking = false;
@@ -271,7 +272,6 @@ static void ResetAll() {
     StopSway();
     g_cooldown = 0.f;
     g_stateInit = false;
-    g_viewHold = 0.f;
 }
 
 // ---------------------------------------------------------------- smoothed camera
@@ -368,7 +368,7 @@ static void Update() {
 
     // somebody else (mission camera, character switch...) owns the screen: stay out of the way
     bool ours = g_camOn && N::RenderingCam() == g_cam;
-    if (!N::CamRendering() && !ours) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
+    if (!N::CamRendering() && !ours) { ReleaseCam(); ResetSmoothing(); return; }   // somebody else owns the screen for now
     if (g_camOn && !ours) ReleaseCam();   // the game switched our camera off (view change...): start it again
     if (N::Cutscene() || N::SwitchActive() || N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
     if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 4.0f; return; }
@@ -382,10 +382,10 @@ static void Update() {
     float sf     = std::clamp(speed / (inVeh ? 28.f : 6.5f), 0.f, 1.f);
 
     // first person? (view mode, or the camera sits right at the character's head)
-    bool viewFp = inVeh ? (N::VehCamView() == 4) : (N::PedCamView() == 4);
-    if (g_stateInit && viewFp != g_prevViewFp) g_viewHold = 2.0f;   // view just changed: trust the view mode while the camera glides
-    g_prevViewFp = viewFp;
-    if (g_viewHold > 0.f) { g_viewHold -= dt; g_fpLike = viewFp; }
+    int  view   = inVeh ? N::VehCamView() : N::PedCamView();
+    bool viewFp = (view == 4);
+    bool viewTp = (view >= 0 && view <= 2);                    // the game says: third person (close / medium / far)
+    if (viewTp) g_fpLike = false;                              // never treat a third person view as first person
     else {
         Vector3 c = N::CamPos(), h = N::Bone(ped, 31086);      // SKEL_Head
         float dx = c.x - h.x, dy = c.y - h.y, dz = c.z - h.z;
@@ -405,9 +405,10 @@ static void Update() {
         float cd = 0.f;
         if (fp != g_prevFp || inVeh != g_prevVeh) cd = 1.2f;
         else if (sprintTP != g_prevSprint)        cd = 1.5f;
+        if (view != g_prevView) cd = std::max(cd, 1.5f);   // V pressed: let the game do its own camera transition untouched
         if (cd > 0.f) { ReleaseCam(); ResetSmoothing(); g_cooldown = std::max(g_cooldown, cd); }
     }
-    g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_stateInit = true;
+    g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_prevView = view; g_stateInit = true;
     if (g_cooldown > 0.f) g_cooldown -= dt;
 
     // ---- sway: the game's own slow wobble shake ----
@@ -419,7 +420,9 @@ static void Update() {
         g_shakeCheck = 0.f;
         if (!N::IsShaking()) g_shaking = false;
     }
-    if (sw.on && sw.pct > 0 && !ragdoll) {
+    if (sw.on && sw.pct > 0 && !ragdoll && g_cooldown > 0.f && !g_shaking) {
+        // wait: the game just cleared the shake during a view change; start it again after the transition
+    } else if (sw.on && sw.pct > 0 && !ragdoll) {
         g_swayAmp += ((0.7f + 0.3f * sf) - g_swayAmp) * std::min(1.f, dt * 3.f);
         float amp = (sw.pct / 100.f) * g_swayMaxAmp * g_swayAmp;
         if (!g_shaking) { N::ShakeStart(g_swayType, amp); g_shaking = true; g_shakeCheck = 0.f; }
@@ -490,7 +493,7 @@ static void Update() {
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
     float yaw = rot.z, pitch = rot.x;
-    bool pinFP = fp && !inVeh && g_bobAmp > 0.f;           // first person on foot: the camera only moves with your input
+    bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
 
     float dYaw = 0.f, dPitch = 0.f, pinY = 0.f, pinP = 0.f;
     if (g_havePrev) {
@@ -525,7 +528,7 @@ static void Update() {
     g_prevBobH = fx.bobH; g_prevBobP = fx.bobP;
 
     float cY = corrYaw + g_carryYaw, cP = corrPitch + g_carryPitch;
-    bool wy = fabsf(cY) > 0.002f, wp = fabsf(cP) > 0.002f;   // only touch what is needed
+    bool wy = fabsf(cY) > g_writeEps, wp = fabsf(cP) > g_writeEps;   // only touch what is needed
     if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
     if (wp) N::SetRelPitch(std::clamp(N::RelPitch() + cP, -89.f, 89.f));
     g_expYaw   = wy ? Wrap180(yaw + cY) : yaw;
