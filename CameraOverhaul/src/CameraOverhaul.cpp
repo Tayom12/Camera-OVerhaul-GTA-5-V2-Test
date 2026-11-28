@@ -102,7 +102,7 @@ static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
 static int   g_feedFwd     = 1;       // compatible mode: smooth this frame's input, not last frame's
-static float g_writeEps     = 0.03f;   // compatible mode: smallest camera correction (degrees) that is written to the game
+static float g_writeEps     = 0.002f;   // compatible mode: smallest camera correction (degrees) that is written to the game
 static float g_blurMax      = 1.0f;    // cinematic mode: motion blur strength at 100%
 static float g_bobPitchDeg  = 0.30f;   // dip at every footstep at 100%
 static float g_bobHeadDeg   = 0.50f;   // lean toward the planted foot at 100%
@@ -236,6 +236,9 @@ struct Foot { int bone; float z1, z2, peak, lastStep; bool init; };
 static Foot  g_feet[2] = { { 14201, 0, 0, 0, -9, false },    // SKEL_L_Foot
                            { 52301, 0, 0, 0, -9, false } };  // SKEL_R_Foot
 static float g_bobPhase = 0.f, g_bobAmp = 0.f, g_phasePending = 0.f;
+// bob springs: every footstep kicks a damped spring, so the camera only moves when a foot lands (1 = peak)
+static float g_spP = 0.f, g_spPv = 0.f, g_spH = 0.f, g_spHv = 0.f, g_stepTimer = 0.f;
+static int   g_nextFoot = 0;
 // compatible mode
 static bool  g_havePrev = false;
 static float g_expYaw, g_expPitch;
@@ -256,11 +259,24 @@ static void ResetSmoothing() {
     g_carryYaw = g_carryPitch = 0.f;
 }
 
+// the learned "degrees per unit of look input" differs between first / third person and foot / vehicle,
+// so it must be forgotten whenever the view changes
+static void ResetGains() {
+    g_sxyY = g_sxxY = g_sxyP = g_sxxP = 0.f;
+    g_ctrlYPrev = g_ctrlPPrev = 0.f;
+}
+
 static void ReleaseCam() {
+    bool wasOn = g_camOn;
     if (g_cam) {
-        if (N::RenderingCam() == g_cam) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
-        if (CAM::DOES_CAM_EXIST(g_cam)) { CAM::SET_CAM_ACTIVE(g_cam, FALSE); CAM::DESTROY_CAM(g_cam, FALSE); }
+        bool exists = CAM::DOES_CAM_EXIST(g_cam) != 0;
+        if (exists && N::RenderingCam() == g_cam) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
+        if (exists) { CAM::SET_CAM_ACTIVE(g_cam, FALSE); CAM::DESTROY_CAM(g_cam, FALSE); }
         g_cam = 0;
+    }
+    if (wasOn && !N::CamRendering()) {              // the game destroyed our camera (character switch...) but script rendering is
+        Cam rc = N::RenderingCam();                 // still on -> the screen stays frozen on the old character: switch it off
+        if (rc <= 0 || !CAM::DOES_CAM_EXIST(rc)) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
     }
     g_camOn = false;
     g_have = false;
@@ -269,6 +285,8 @@ static void ReleaseCam() {
 static void ResetAll() {
     g_have = false;
     ResetSmoothing();
+    ResetGains();
+    g_spP = g_spPv = g_spH = g_spHv = 0.f; g_stepTimer = 0.f; g_nextFoot = 0;
     g_prevBobP = g_prevBobH = 0.f;
     g_phasePending = 0.f; g_frozen = 0.f;
     for (auto& f : g_feet) f.init = false;
@@ -276,6 +294,25 @@ static void ResetAll() {
     StopSway();
     g_cooldown = 0.f;
     g_stateInit = false;
+}
+
+// ---------------------------------------------------------------- head bob (one kick per footstep)
+static void BobKick(int foot) {
+    const float wP = PI2 * 3.2f, wH = PI2 * 2.0f;
+    g_spPv += -1.83f * wP * 2.0f;                      // dip at the footstep (swing 0 .. -2, same size as the old -1 .. +1)
+    g_spHv += (foot == 0 ? 1.f : -1.f) * 2.18f * wH;   // lean toward the planted foot (left = +)
+    g_stepTimer = 0.f;
+    g_nextFoot = 1 - foot;
+}
+
+static void BobSprings(float dt) {
+    const float wP = PI2 * 3.2f, zP = 0.5f, wH = PI2 * 2.0f, zH = 0.7f;
+    int n = std::clamp((int)ceilf(dt / 0.008f), 1, 16);
+    float h = dt / n;
+    for (int i = 0; i < n; ++i) {
+        g_spPv += (-wP * wP * g_spP - 2.f * zP * wP * g_spPv) * h;  g_spP += g_spPv * h;
+        g_spHv += (-wH * wH * g_spH - 2.f * zH * wH * g_spHv) * h;  g_spH += g_spHv * h;
+    }
 }
 
 // ---------------------------------------------------------------- smoothed camera
@@ -370,12 +407,21 @@ static void Update() {
     Player pl  = N::PlayerId();
     Ped    ped = N::PlayerPed();
 
-    // somebody else (mission camera, character switch...) owns the screen: stay out of the way
+    // character switch / cutscene / death / new character: give the camera back FIRST, before anything else can return early
+    if (N::Cutscene() || N::SwitchActive() || N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
+    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 1.0f; return; }
+
+    // our camera is stuck somewhere far from the current character (old character after a switch): hand it back
+    if (g_camOn && g_cam && CAM::DOES_CAM_EXIST(g_cam)) {
+        Vector3 cc = CAM::GET_CAM_COORD(g_cam), pc = N::Coords(ped);
+        float ex = cc.x - pc.x, ey = cc.y - pc.y, ez = cc.z - pc.z;
+        if (ex * ex + ey * ey + ez * ez > 60.f * 60.f) { ReleaseCam(); ResetAll(); g_cooldown = 1.0f; return; }
+    }
+
+    // somebody else (mission camera...) owns the screen: stay out of the way
     bool ours = g_camOn && N::RenderingCam() == g_cam;
     if (!N::CamRendering() && !ours) { ReleaseCam(); ResetSmoothing(); return; }   // somebody else owns the screen for now
     if (g_camOn && !ours) ReleaseCam();   // the game switched our camera off (view change...): start it again
-    if (N::Cutscene() || N::SwitchActive() || N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
-    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 4.0f; return; }
 
     bool inVeh   = N::InVehicle(ped) != 0;
     bool ragdoll = N::Ragdoll(ped) != 0;
@@ -410,7 +456,7 @@ static void Update() {
         if (fp != g_prevFp || inVeh != g_prevVeh) cd = 1.2f;
         else if (sprintTP != g_prevSprint)        cd = 1.5f;
         if (view != g_prevView) cd = std::max(cd, 1.5f);   // V pressed: let the game do its own camera transition untouched
-        if (cd > 0.f) { ReleaseCam(); ResetSmoothing(); g_cooldown = std::max(g_cooldown, cd); }
+        if (cd > 0.f) { ReleaseCam(); ResetSmoothing(); ResetGains(); g_cooldown = std::max(g_cooldown, cd); }
     }
     g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_prevView = view; g_stateInit = true;
     if (g_cooldown > 0.f) g_cooldown -= dt;
@@ -438,7 +484,7 @@ static void Update() {
     bool onFoot  = !inVeh && !ragdoll;
     bool bobWant = bo.on && bo.pct > 0 && onFoot && fp && !N::Falling(ped) && !aiming && speed > 0.8f && moveInput;
     float f_cycle = 0.9f + 0.8f * sf;                                   // one cycle = left step + right step
-    g_bobPhase = fmodf(g_bobPhase + dt * f_cycle * PI2, PI2);
+    float stepInterval = 0.5f / f_cycle;                                // seconds between two footsteps
     if (onFoot) {
         float rootZ = N::Coords(ped).z;
         for (int i = 0; i < 2; ++i) {
@@ -449,31 +495,25 @@ static void Update() {
                 bool lowest = (f.z2 > f.z1 + 0.0005f) && (zr >= f.z1 - 0.0005f);   // the foot just landed
                 if (lowest && (f.peak - f.z1) > 0.05f && (g_time - f.lastStep) > 0.14f) {
                     f.lastStep = g_time; f.peak = f.z1;
-                    if (bobWant && speed > 1.0f)                        // left foot lands at 0, right foot at PI
-                        g_phasePending = WrapPi(((i == 0) ? 0.f : PI) - g_bobPhase);
+                    if (bobWant && speed > 1.0f) BobKick(i);            // the bob happens exactly when this foot lands
                 }
             }
             f.z2 = f.z1; f.z1 = zr; f.init = true;
         }
     } else for (auto& f : g_feet) f.init = false;
-    {   // pull the phase toward the footstep gradually (no sudden jumps)
-        if (!bobWant) g_phasePending = 0.f;
-        float take = g_phasePending * std::min(1.f, dt * 6.f);
-        float maxTake = dt * f_cycle * PI2 * 0.3f;               // never speed up / slow down the bob by more than 30%
-        take = std::clamp(take, -maxTake, maxTake);
-        g_bobPhase = fmodf(g_bobPhase + take + PI2, PI2);
-        g_phasePending -= take;
-    }
+    // if a footstep was missed (detection is not perfect), keep the rhythm with a timer so the bob never stops or doubles up
+    if (bobWant) { g_stepTimer += dt; if (g_stepTimer > stepInterval * 1.5f) BobKick(g_nextFoot); }
+    else g_stepTimer = 0.f;
+    BobSprings(dt);
 
     g_bobAmp += ((bobWant ? (0.45f + 0.55f * sf) : 0.f) - g_bobAmp) * std::min(1.f, dt * 6.f);
     if (g_bobAmp < 0.002f) g_bobAmp = 0.f;
     float bk = bo.pct / 100.f * g_bobAmp;
-    float c1 = cosf(g_bobPhase), c2 = cosf(2.f * g_bobPhase);
     Fx fx;
-    fx.bobP = -c2 * g_bobPitchDeg * bk;          // dip at every footstep, rise in between
-    fx.bobH =  c1 * g_bobHeadDeg  * bk;          // lean toward the planted foot
-    fx.bobZ = -c2 * g_bobVertM    * bk;          // (cinematic mode only)
-    fx.bobX = -c1 * g_bobLatM     * bk;
+    fx.bobP =  g_spP * g_bobPitchDeg * bk;       // dip only when a foot lands, then settles back to exactly zero
+    fx.bobH =  g_spH * g_bobHeadDeg  * bk;       // lean toward the planted foot
+    fx.bobZ =  g_spP * g_bobVertM    * bk;       // (cinematic mode only)
+    fx.bobX = -g_spH * g_bobLatM     * bk;
 
     const Effect& sm = g_fx[FX_SMOOTH];
     fx.smPct   = (sm.on && sm.pct > 0) ? sm.pct : 0;
