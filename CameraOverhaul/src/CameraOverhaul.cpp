@@ -101,6 +101,7 @@ static float g_ownSwayYaw   = 2.20f, g_ownSwayPitch = 1.40f;
 static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
+static int   g_feedFwd     = 1;       // compatible mode: smooth this frame's input, not last frame's
 static float g_writeEps     = 0.03f;   // compatible mode: smallest camera correction (degrees) that is written to the game
 static float g_blurMax      = 1.0f;    // cinematic mode: motion blur strength at 100%
 static float g_bobPitchDeg  = 0.30f;   // dip at every footstep at 100%
@@ -242,7 +243,6 @@ static float g_holdYaw, g_holdPitch, g_hold2Yaw, g_hold2Pitch;
 static float g_carryYaw, g_carryPitch;
 static float g_ctrlYPrev = 0.f, g_ctrlPPrev = 0.f;                 // look input of the previous frame
 static float g_sxyY = 0.f, g_sxxY = 0.f, g_sxyP = 0.f, g_sxxP = 0.f; // learned "degrees per unit of look input"
-static int   g_feedFwd = 1;                                        // compatible mode: smooth this frame's input, not last frame's
 static float g_prevBobP, g_prevBobH;
 static float g_lookTimer = 0.f;
 // cinematic watchdog
@@ -543,12 +543,14 @@ static void Update() {
         corrYaw = g_holdYaw + g_hold2Yaw; corrPitch = g_holdPitch + g_hold2Pitch;
         g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
     }
+    bool bobbing = g_bobAmp > 0.f || g_prevBobH != 0.f || g_prevBobP != 0.f;   // the bob needs fine steps, or it moves in stairs
     corrYaw   += (fx.bobH - g_prevBobH) + pinY;
     corrPitch += (fx.bobP - g_prevBobP) + pinP;
     g_prevBobH = fx.bobH; g_prevBobP = fx.bobP;
 
     float cY = corrYaw + g_carryYaw, cP = corrPitch + g_carryPitch;
-    bool wy = fabsf(cY) > g_writeEps, wp = fabsf(cP) > g_writeEps;   // only touch what is needed
+    float eps = bobbing ? 0.002f : g_writeEps;
+    bool wy = fabsf(cY) > eps, wp = fabsf(cP) > eps;   // only touch what is needed
     if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
     if (wp) N::SetRelPitch(std::clamp(N::RelPitch() + cP, -89.f, 89.f));
     g_expYaw   = wy ? Wrap180(yaw + cY) : yaw;
