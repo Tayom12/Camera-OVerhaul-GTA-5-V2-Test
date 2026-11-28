@@ -228,6 +228,9 @@ static bool  g_fpLike = false;
 static int   g_prevView = -2;
 static Ped   g_lastPed = 0;
 static float g_shakeCheck = 0.f, g_swayAmp = 0.f;
+static int   g_shakeMiss = 0;
+static float g_wheelHold = 0.f, g_gameFxHold = 0.f, g_gpStable = 0.f, g_prevDist = 0.f, g_distRate = 0.f;
+static bool  g_haveDist = false;
 static bool  g_shaking = false;
 static float g_time = 0.f;
 
@@ -266,15 +269,15 @@ static void ResetGains() {
     g_ctrlYPrev = g_ctrlPPrev = 0.f;
 }
 
-static void ReleaseCam() {
+static void ReleaseCam(bool touchRender = true) {
     bool wasOn = g_camOn;
     if (g_cam) {
         bool exists = CAM::DOES_CAM_EXIST(g_cam) != 0;
-        if (exists && N::RenderingCam() == g_cam) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
+        if (exists && touchRender && N::RenderingCam() == g_cam) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
         if (exists) { CAM::SET_CAM_ACTIVE(g_cam, FALSE); CAM::DESTROY_CAM(g_cam, FALSE); }
         g_cam = 0;
     }
-    if (wasOn && !N::CamRendering()) {              // the game destroyed our camera (character switch...) but script rendering is
+    if (wasOn && touchRender && !N::CamRendering()) {              // the game destroyed our camera (character switch...) but script rendering is
         Cam rc = N::RenderingCam();                 // still on -> the screen stays frozen on the old character: switch it off
         if (rc <= 0 || !CAM::DOES_CAM_EXIST(rc)) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
     }
@@ -287,6 +290,7 @@ static void ResetAll() {
     ResetSmoothing();
     ResetGains();
     g_spP = g_spPv = g_spH = g_spHv = 0.f; g_stepTimer = 0.f; g_nextFoot = 0;
+    g_haveDist = false; g_distRate = 0.f; g_gameFxHold = 0.f; g_shakeMiss = 0;
     g_prevBobP = g_prevBobH = 0.f;
     g_phasePending = 0.f; g_frozen = 0.f;
     for (auto& f : g_feet) f.init = false;
@@ -408,8 +412,12 @@ static void Update() {
     Ped    ped = N::PlayerPed();
 
     // character switch / cutscene / death / new character: give the camera back FIRST, before anything else can return early
-    if (N::Cutscene() || N::SwitchActive() || N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
-    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 1.0f; return; }
+    // character wheel (Alt): give the camera back BEFORE the switch starts, so we never cut the game's own switch camera
+    if (N::CtrlNorm(19) > 0.5f) g_wheelHold = 2.0f; else if (g_wheelHold > 0.f) g_wheelHold -= dt;
+    if (g_wheelHold > 0.f) { ReleaseCam(); ResetAll(); g_cooldown = 1.0f; return; }
+    if (N::Cutscene() || N::SwitchActive()) { ReleaseCam(false); ResetAll(); g_lastPed = 0; g_gpStable = 0.f; return; }   // the game owns the cameras: don't touch rendering
+    if (N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
+    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 1.0f; g_gpStable = 0.f; return; }
 
     // our camera is stuck somewhere far from the current character (old character after a switch): hand it back
     if (g_camOn && g_cam && CAM::DOES_CAM_EXIST(g_cam)) {
@@ -420,6 +428,7 @@ static void Update() {
 
     // somebody else (mission camera...) owns the screen: stay out of the way
     bool ours = g_camOn && N::RenderingCam() == g_cam;
+    if (N::CamRendering()) g_gpStable += dt; else if (!ours) g_gpStable = 0.f;
     if (!N::CamRendering() && !ours) { ReleaseCam(); ResetSmoothing(); return; }   // somebody else owns the screen for now
     if (g_camOn && !ours) ReleaseCam();   // the game switched our camera off (view change...): start it again
 
@@ -450,12 +459,26 @@ static void Update() {
     bool moveInput = fabsf(N::CtrlNorm(30)) > 0.1f || fabsf(N::CtrlNorm(31)) > 0.1f;   // you are actually walking
     bool sprintTP = N::CtrlNorm(21) > 0.5f && !inVeh && !fp;
 
+    // game-driven camera zoom (sprint pull-back, jump, zoom back in): writing to the game camera cancels its blend,
+    // so in compatible mode we stay out until it has settled
+    {
+        Vector3 cc = N::CamPos(), ec = N::Coords(ent);
+        float gx = cc.x - ec.x, gy = cc.y - ec.y, gz = cc.z - ec.z;
+        float dist = sqrtf(gx * gx + gy * gy + gz * gz);
+        float rate = (g_haveDist && dt > 0.004f) ? (dist - g_prevDist) / dt : 0.f;
+        g_prevDist = dist; g_haveDist = true;
+        g_distRate += (rate - g_distRate) * std::min(1.f, dt * 12.f);
+        bool gfx = !inVeh && !fp && (PED::IS_PED_JUMPING(ped) != 0 || N::Falling(ped) ||
+                                     (sprintTP && !g_smoothSprint) || fabsf(g_distRate) > 1.5f);
+        if (gfx) g_gameFxHold = 0.35f; else if (g_gameFxHold > 0.f) g_gameFxHold -= dt;
+    }
+
     // leave the camera alone while the game transitions (view change, vehicle in/out, sprint start/stop)
     if (g_stateInit) {
         float cd = 0.f;
-        if (fp != g_prevFp || inVeh != g_prevVeh) cd = 1.2f;
-        else if (sprintTP != g_prevSprint)        cd = 1.5f;
-        if (view != g_prevView) cd = std::max(cd, 1.5f);   // V pressed: let the game do its own camera transition untouched
+        if (fp != g_prevFp || inVeh != g_prevVeh) cd = 0.5f;
+        else if (sprintTP != g_prevSprint)        cd = 0.3f;
+        if (view != g_prevView) cd = std::max(cd, 0.5f);   // V pressed: let the game do its own camera transition untouched
         if (cd > 0.f) { ReleaseCam(); ResetSmoothing(); ResetGains(); g_cooldown = std::max(g_cooldown, cd); }
     }
     g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_prevView = view; g_stateInit = true;
@@ -466,14 +489,15 @@ static void Update() {
     if (g_shaking && g_swayTypeChanged) { N::ShakeStop(); g_shaking = false; }
     g_swayTypeChanged = false;
     g_shakeCheck += dt;
-    if (g_shaking && g_shakeCheck > 0.3f) {            // the game clears shakes on view changes: start again
+    if (g_shaking && g_shakeCheck > 0.3f) {            // the game clears shakes on view changes: start again (softly)
         g_shakeCheck = 0.f;
-        if (!N::IsShaking()) g_shaking = false;
+        if (!N::IsShaking()) { if (++g_shakeMiss >= 2) { g_shaking = false; g_swayAmp = 0.f; g_shakeMiss = 0; } }
+        else g_shakeMiss = 0;
     }
     if (sw.on && sw.pct > 0 && !ragdoll && g_cooldown > 0.f && !g_shaking) {
         // wait: the game just cleared the shake during a view change; start it again after the transition
     } else if (sw.on && sw.pct > 0 && !ragdoll) {
-        g_swayAmp += ((0.7f + 0.3f * sf) - g_swayAmp) * std::min(1.f, dt * 3.f);
+        g_swayAmp += ((fp ? 0.85f : (0.7f + 0.3f * sf)) - g_swayAmp) * std::min(1.f, dt * 3.f);   // first person: constant, no pumping with speed
         float amp = (sw.pct / 100.f) * g_swayMaxAmp * g_swayAmp;
         if (!g_shaking) { N::ShakeStart(g_swayType, amp); g_shaking = true; g_shakeCheck = 0.f; }
         N::ShakeAmp(amp);
@@ -523,7 +547,7 @@ static void Update() {
     // ================= Cinematic: smoothed copy of the game camera =================
     if (g_smoothMode == 2) {
         g_aimBlend += ((aiming ? 1.f : 0.f) - g_aimBlend) * std::min(1.f, dt * 10.f);
-        bool wantCam = (fx.smPct > 0 || g_bobAmp > 0.f) && g_cooldown <= 0.f && !sprintTP && !ragdoll &&
+        bool wantCam = (fx.smPct > 0 || g_bobAmp > 0.f) && g_cooldown <= 0.f && (g_camOn || g_gpStable > 0.5f) && !sprintTP && !ragdoll &&
                        !fpOff && !(aiming && g_aimBlend > 0.99f);
         if (wantCam) Cine(dt, ent, inVeh, fp, sf, lookNow, fx);
         else ReleaseCam();
@@ -532,11 +556,11 @@ static void Update() {
 
     // ================= Compatible: small corrections written to the game camera =================
     if (g_camOn || g_cam) ReleaseCam();
-    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff) { ResetSmoothing(); return; }
+    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || g_gameFxHold > 0.f) { ResetSmoothing(); return; }
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
-    float yaw = rot.z, pitch = rot.x;
+    float yaw = inVeh ? N::RelHeading() : rot.z, pitch = inVeh ? N::RelPitch() : rot.x;   // in a vehicle the world angle also moves with the vehicle
     float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);               // look input of THIS frame (the camera has not moved with it yet)
     bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
 
@@ -549,8 +573,8 @@ static void Update() {
             // learn how many degrees one unit of look input turns the camera (least squares, ~2 s memory):
             // last frame's input against how far the camera actually turned
             float lam = expf(-dt / 2.f);
-            g_sxyY = g_sxyY * lam + g_ctrlYPrev * rawY;  g_sxxY = g_sxxY * lam + g_ctrlYPrev * g_ctrlYPrev;
-            g_sxyP = g_sxyP * lam + g_ctrlPPrev * rawP;  g_sxxP = g_sxxP * lam + g_ctrlPPrev * g_ctrlPPrev;
+            if (fabsf(g_ctrlYPrev) > 0.01f && fabsf(rawY) < 25.f) { g_sxyY = g_sxyY * lam + g_ctrlYPrev * rawY;  g_sxxY = g_sxxY * lam + g_ctrlYPrev * g_ctrlYPrev; }
+            if (fabsf(g_ctrlPPrev) > 0.01f && fabsf(rawP) < 25.f) { g_sxyP = g_sxyP * lam + g_ctrlPPrev * rawP;  g_sxxP = g_sxxP * lam + g_ctrlPPrev * g_ctrlPPrev; }
             if (inputActive) {                             // only your own look input gets smoothed
                 if (g_feedFwd) {
                     // this frame's input is already known, so smooth it right away instead of one frame late
