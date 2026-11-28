@@ -146,6 +146,7 @@ static void LoadIni() {
     g_ownSwayPitch = f("OwnSwayPitchDegrees", g_ownSwayPitch);
     g_swayMaxAmp   = f("SwayMaxAmplitude", g_swayMaxAmp);
     g_writeEps     = f("WriteThresholdDegrees", g_writeEps);
+    g_feedFwd      = GetPrivateProfileIntA("Tuning", "FeedForward", 1, g_iniPath);
     g_blurMax      = f("MotionBlurMax", g_blurMax);
     g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
     g_bobHeadDeg   = f("BobHeadingDegrees", g_bobHeadDeg);
@@ -239,6 +240,9 @@ static bool  g_havePrev = false;
 static float g_expYaw, g_expPitch;
 static float g_holdYaw, g_holdPitch, g_hold2Yaw, g_hold2Pitch;
 static float g_carryYaw, g_carryPitch;
+static float g_ctrlYPrev = 0.f, g_ctrlPPrev = 0.f;                 // look input of the previous frame
+static float g_sxyY = 0.f, g_sxxY = 0.f, g_sxyP = 0.f, g_sxxP = 0.f; // learned "degrees per unit of look input"
+static int   g_feedFwd = 1;                                        // compatible mode: smooth this frame's input, not last frame's
 static float g_prevBobP, g_prevBobH;
 static float g_lookTimer = 0.f;
 // cinematic watchdog
@@ -493,6 +497,7 @@ static void Update() {
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
     float yaw = rot.z, pitch = rot.x;
+    float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);               // look input of THIS frame (the camera has not moved with it yet)
     bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
 
     float dYaw = 0.f, dPitch = 0.f, pinY = 0.f, pinP = 0.f;
@@ -500,12 +505,27 @@ static void Update() {
         float rawY = Wrap180(yaw - g_expYaw), rawP = pitch - g_expPitch;
         if (fabsf(rawY) > 30.f || fabsf(rawP) > 30.f) {    // look-behind / cut / teleport: don't touch
             ResetSmoothing(); g_cooldown = std::max(g_cooldown, 0.5f); smoothActive = false;
-        } else if (inputActive) {                          // only your own look input gets smoothed
-            dYaw = rawY; dPitch = rawP;
-        } else if (pinFP) {                                // no input: undo any slow drift while bobbing
-            pinY = -rawY; pinP = -rawP;
+        } else {
+            // learn how many degrees one unit of look input turns the camera (least squares, ~2 s memory):
+            // last frame's input against how far the camera actually turned
+            float lam = expf(-dt / 2.f);
+            g_sxyY = g_sxyY * lam + g_ctrlYPrev * rawY;  g_sxxY = g_sxxY * lam + g_ctrlYPrev * g_ctrlYPrev;
+            g_sxyP = g_sxyP * lam + g_ctrlPPrev * rawP;  g_sxxP = g_sxxP * lam + g_ctrlPPrev * g_ctrlPPrev;
+            if (inputActive) {                             // only your own look input gets smoothed
+                if (g_feedFwd) {
+                    // this frame's input is already known, so smooth it right away instead of one frame late
+                    // (the late version leaves frame-to-frame mouse jitter in the picture)
+                    float kY = g_sxxY > 1e-3f ? g_sxyY / g_sxxY : 0.f;
+                    float kP = g_sxxP > 1e-3f ? g_sxyP / g_sxxP : 0.f;
+                    dYaw   = std::clamp(kY * ctrlY, -30.f, 30.f);
+                    dPitch = std::clamp(kP * ctrlP, -30.f, 30.f);
+                } else { dYaw = rawY; dPitch = rawP; }
+            } else if (pinFP) {                            // no input: undo any slow drift while bobbing
+                pinY = -rawY; pinP = -rawP;
+            }
         }
     }
+    g_ctrlYPrev = ctrlY; g_ctrlPPrev = ctrlP;
 
     float corrYaw = 0.f, corrPitch = 0.f;
     if (smoothActive) {
