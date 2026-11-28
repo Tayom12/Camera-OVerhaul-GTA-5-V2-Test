@@ -1,12 +1,12 @@
 // Camera Overhaul - GTA V (Script Hook V)
 //
-//  - Smoothing   : very smooth camera, on foot + in vehicles, 1st + 3rd person
+//  - Smoothing   : on foot + in vehicles, 1st + 3rd person. Two modes (own row in the menu):
+//        Compatible : nudges the game camera. Keeps QuantV effects; motion blur dips while the camera moves.
+//        Cinematic  : renders a smoothed copy of the camera. Very smooth, but the game then drops
+//                     QuantV effects (blur, eye candy, reflections) because it is a different camera.
 //  - Sway        : slow sway using the game's own camera shake (type is its own menu option)
 //  - Head bobbing: 1st person on foot, locked to your footsteps
-//  - Motion blur : blur for the smoothed camera
-// Smoothing, bobbing and blur render a smoothed copy of the game camera, so the game's own
-// camera is never touched (no drifting, motion blur and view transitions keep working).
-// Menu: F10. Numpad: 8/2 select row, 4/6 change (intensity, or sway type), -/+ (num) +/-1,
+// Menu: F10. Numpad: 8/2 select row, 4/6 change (intensity, mode or sway type), -/+ (num) +/-1,
 //                    5 on/off, 0 save.
 
 #define NOMINMAX
@@ -47,6 +47,10 @@ namespace N {
     inline Vector3 CamPos()             { return CAM::GET_GAMEPLAY_CAM_COORD(); }
     inline Vector3 CamRot()             { return CAM::GET_GAMEPLAY_CAM_ROT(2); }
     inline float CamFov()               { return CAM::GET_GAMEPLAY_CAM_FOV(); }
+    inline float RelHeading()           { return CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING(); }
+    inline float RelPitch()             { return CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH(); }
+    inline void  SetRelHeading(float h) { CAM::SET_GAMEPLAY_CAM_RELATIVE_HEADING(h); }
+    inline void  SetRelPitch(float p)   { CAM::SET_GAMEPLAY_CAM_RELATIVE_PITCH(p, 1.0f); }
     inline void  ShakeStart(char* t, float a) { CAM::SHAKE_GAMEPLAY_CAM(t, a); }
     inline void  ShakeAmp(float a)      { CAM::SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(a); }
     inline void  ShakeStop()            { CAM::STOP_GAMEPLAY_CAM_SHAKING(TRUE); }
@@ -67,8 +71,8 @@ namespace N {
 
 // ---------------------------------------------------------------- settings
 enum { FX_SMOOTH = 0, FX_SWAY = 1, FX_BOB = 2, FX_BLUR = 3, FX_COUNT = 4 };
-enum { ROW_SMOOTH = 0, ROW_SWAY = 1, ROW_TYPE = 2, ROW_BOB = 3, ROW_BLUR = 4, ROW_COUNT = 5 };
-static const int kRowFx[ROW_COUNT] = { FX_SMOOTH, FX_SWAY, -1, FX_BOB, FX_BLUR };   // -1 = not an effect row
+enum { ROW_SMOOTH = 0, ROW_MODE = 1, ROW_SWAY = 2, ROW_TYPE = 3, ROW_BOB = 4, ROW_BLUR = 5, ROW_COUNT = 6 };
+static const int kRowFx[ROW_COUNT] = { FX_SMOOTH, -1, FX_SWAY, -1, FX_BOB, FX_BLUR };   // -1 = selector row (mode / sway type)
 struct Effect { bool on; int pct; };
 
 static HMODULE g_module;
@@ -76,30 +80,32 @@ static char    g_iniPath[MAX_PATH];
 static Effect  g_fx[FX_COUNT] = { {true, 40}, {true, 50}, {true, 50}, {true, 50} };
 static const char* kSection[FX_COUNT] = { "Smoothing", "Sway", "HeadBobbing", "MotionBlur" };
 static const char* kName[FX_COUNT]    = { "Camera Smoothing", "Camera Sway", "Head Bobbing", "Motion Blur" };
-static const char* kScope[FX_COUNT]   = { "1st+3rd, foot+vehicle", "1st+3rd, foot+vehicle",
-                                          "1st person, every footstep", "smoothed camera, all views" };
+static const char* kScope[FX_COUNT]   = { "1st+3rd, foot+vehicle", "1st+3rd, foot+vehicle", "1st person, every footstep", "Cinematic mode camera" };
 
 static const char* kShakeTypes[] = { "DRUNK_SHAKE", "FAMILY5_DRUG_TRIP_SHAKE",
                                      "ROAD_VIBRATION_SHAKE", "HAND_SHAKE" };
 static const int kShakeCount = (int)(sizeof(kShakeTypes) / sizeof(kShakeTypes[0]));
 
 static int   g_menuKey      = VK_F10;
+static int   g_smoothMode   = 1;       // 1 = Compatible, 2 = Cinematic
+static int   g_smoothPitch  = 0;       // compatible mode: also smooth up/down (can drift)
+static int   g_smoothSprint = 0;       // compatible mode: keep smoothing while sprinting in third person
 static float g_maxLagSec    = 0.30f;   // smoothing time constant per stage at 100% (2 stages)
 static int   g_fpEffects    = 1;       // smoothing + bobbing in first person (0 = leave first person untouched)
 static float g_nearClipFP   = 0.15f;   // first person near clip (hides the head)
 static float g_fpForward    = 0.08f;   // first person on foot: camera moves this far forward (hides the eyes)
 static float g_farClip      = 3000.f;
 static float g_latency      = 1.0f;    // frames of camera lag compensated for moving vehicles / characters
-static float g_blurMax      = 1.0f;    // motion blur strength at 100%
 static int   g_cineOwnSway  = 0;       // 1 = add our own sway to the smoothed camera
 static float g_ownSwayYaw   = 2.20f, g_ownSwayPitch = 1.40f;
 static char  g_swayType[48] = "DRUNK_SHAKE";
 static bool  g_swayTypeChanged = false;
 static float g_swayMaxAmp   = 2.00f;
-static float g_bobPitchDeg  = 0.80f;   // dip at every footstep at 100%
-static float g_bobHeadDeg   = 0.90f;   // lean toward the planted foot at 100%
-static float g_bobVertM     = 0.030f;  // head moves down at every footstep (metres at 100%)
-static float g_bobLatM      = 0.020f;  // head moves toward the planted foot (metres at 100%)
+static float g_blurMax      = 1.0f;    // cinematic mode: motion blur strength at 100%
+static float g_bobPitchDeg  = 0.30f;   // dip at every footstep at 100%
+static float g_bobHeadDeg   = 0.50f;   // lean toward the planted foot at 100%
+static float g_bobVertM     = 0.025f;  // cinematic mode: head moves down at every footstep (metres at 100%)
+static float g_bobLatM      = 0.018f;  // cinematic mode: head moves toward the planted foot (metres at 100%)
 
 static bool  g_menu = false;
 static int   g_sel  = 0;
@@ -115,6 +121,7 @@ static void LoadIni() {
         g_fx[i].on  = GetPrivateProfileIntA(kSection[i], "Enabled", g_fx[i].on, g_iniPath) != 0;
         g_fx[i].pct = std::clamp((int)GetPrivateProfileIntA(kSection[i], "Intensity", g_fx[i].pct, g_iniPath), 0, 100);
     }
+    g_smoothMode = std::clamp((int)GetPrivateProfileIntA("Smoothing", "Mode", 1, g_iniPath), 1, 2);
     GetPrivateProfileStringA("Sway", "ShakeType", "DRUNK_SHAKE", g_swayType, 48, g_iniPath);
     bool known = false;
     for (int i = 0; i < kShakeCount; ++i) if (strcmp(g_swayType, kShakeTypes[i]) == 0) known = true;
@@ -131,11 +138,13 @@ static void LoadIni() {
     g_fpForward    = f("FirstPersonForwardMeters", g_fpForward);
     g_farClip      = f("FarClip", g_farClip);
     g_latency      = f("LatencyFrames", g_latency);
-    g_blurMax      = f("MotionBlurMax", g_blurMax);
+    g_smoothPitch  = GetPrivateProfileIntA("Tuning", "SmoothPitch", 0, g_iniPath);
+    g_smoothSprint = GetPrivateProfileIntA("Tuning", "SmoothWhileSprinting", 0, g_iniPath);
     g_cineOwnSway  = GetPrivateProfileIntA("Tuning", "OwnSway", 0, g_iniPath);
     g_ownSwayYaw   = f("OwnSwayYawDegrees", g_ownSwayYaw);
     g_ownSwayPitch = f("OwnSwayPitchDegrees", g_ownSwayPitch);
     g_swayMaxAmp   = f("SwayMaxAmplitude", g_swayMaxAmp);
+    g_blurMax      = f("MotionBlurMax", g_blurMax);
     g_bobPitchDeg  = f("BobPitchDegrees", g_bobPitchDeg);
     g_bobHeadDeg   = f("BobHeadingDegrees", g_bobHeadDeg);
     g_bobVertM     = f("BobVerticalMeters", g_bobVertM);
@@ -151,6 +160,8 @@ static void SaveIni() {
         sprintf_s(b, "%d", g_fx[i].pct);
         WritePrivateProfileStringA(kSection[i], "Intensity", b, g_iniPath);
     }
+    sprintf_s(b, "%d", g_smoothMode);
+    WritePrivateProfileStringA("Smoothing", "Mode", b, g_iniPath);
     WritePrivateProfileStringA("Sway", "ShakeType", g_swayType, g_iniPath);
     g_savedMsgUntil = GetTickCount() + 2000;
 }
@@ -168,13 +179,18 @@ static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
     if (isUp) return;
     if ((int)key == g_menuKey) { if (!wasDown) g_menu = !g_menu; return; }
     if (!g_menu) return;
-    bool typeRow = (g_sel == ROW_TYPE);
-    Effect* e = typeRow ? nullptr : &g_fx[kRowFx[g_sel]];
+    bool selector = (kRowFx[g_sel] < 0);
+    Effect* e = selector ? nullptr : &g_fx[kRowFx[g_sel]];
     switch (key) {
     case VK_NUMPAD8: if (!wasDown) g_sel = (g_sel + ROW_COUNT - 1) % ROW_COUNT; break;
     case VK_NUMPAD2: if (!wasDown) g_sel = (g_sel + 1) % ROW_COUNT; break;
-    case VK_NUMPAD6: if (typeRow) { if (!wasDown) CycleShakeType(+1); } else e->pct = std::min(100, e->pct + 5); break;
-    case VK_NUMPAD4: if (typeRow) { if (!wasDown) CycleShakeType(-1); } else e->pct = std::max(0, e->pct - 5); break;
+    case VK_NUMPAD6: case VK_NUMPAD4: {
+        int dir = (key == VK_NUMPAD6) ? +1 : -1;
+        if (g_sel == ROW_TYPE) { if (!wasDown) CycleShakeType(dir); }
+        else if (g_sel == ROW_MODE) { if (!wasDown) g_smoothMode = (g_smoothMode == 1) ? 2 : 1; }
+        else e->pct = std::clamp(e->pct + dir * 5, 0, 100);
+        break;
+    }
     case VK_ADD:      if (e) e->pct = std::min(100, e->pct + 1); break;
     case VK_SUBTRACT: if (e) e->pct = std::max(0, e->pct - 1); break;
     case VK_NUMPAD5: if (e && !wasDown) e->on = !e->on; break;
@@ -205,6 +221,8 @@ static float g_ownPhase1, g_ownPhase2, g_ownAmp;
 static float g_cooldown = 0.f;
 static bool  g_stateInit = false, g_prevFp = false, g_prevVeh = false, g_prevSprint = false;
 static bool  g_fpLike = false;
+static bool  g_prevViewFp = false;
+static float g_viewHold = 0.f;
 static Ped   g_lastPed = 0;
 static float g_shakeCheck = 0.f, g_swayAmp = 0.f;
 static bool  g_shaking = false;
@@ -214,32 +232,52 @@ static float g_time = 0.f;
 struct Foot { int bone; float z1, z2, peak, lastStep; bool init; };
 static Foot  g_feet[2] = { { 14201, 0, 0, 0, -9, false },    // SKEL_L_Foot
                            { 52301, 0, 0, 0, -9, false } };  // SKEL_R_Foot
-static float g_bobPhase = 0.f, g_bobAmp = 0.f;
+static float g_bobPhase = 0.f, g_bobAmp = 0.f, g_phasePending = 0.f;
+// compatible mode
+static bool  g_havePrev = false;
+static float g_expYaw, g_expPitch;
+static float g_holdYaw, g_holdPitch, g_hold2Yaw, g_hold2Pitch;
+static float g_carryYaw, g_carryPitch;
+static float g_prevBobP, g_prevBobH;
+static float g_lookTimer = 0.f;
+// cinematic watchdog
+static float g_frozen = 0.f;
 
 static void StopSway() { if (g_shaking) { N::ShakeStop(); g_shaking = false; } g_swayAmp = 0.f; }
 
+static void ResetSmoothing() {
+    g_havePrev = false;
+    g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
+    g_carryYaw = g_carryPitch = 0.f;
+}
+
 static void ReleaseCam() {
-    if (g_camOn) {
+    if (g_cam) {
         if (N::RenderingCam() == g_cam) CAM::RENDER_SCRIPT_CAMS(FALSE, FALSE, 0, TRUE, FALSE);
-        CAM::SET_CAM_ACTIVE(g_cam, FALSE);
-        g_camOn = false;
+        if (CAM::DOES_CAM_EXIST(g_cam)) { CAM::SET_CAM_ACTIVE(g_cam, FALSE); CAM::DESTROY_CAM(g_cam, FALSE); }
+        g_cam = 0;
     }
+    g_camOn = false;
     g_have = false;
 }
 
 static void ResetAll() {
     g_have = false;
+    ResetSmoothing();
+    g_prevBobP = g_prevBobH = 0.f;
+    g_phasePending = 0.f; g_frozen = 0.f;
     for (auto& f : g_feet) f.init = false;
     g_bobAmp = 0.f;
     StopSway();
     g_cooldown = 0.f;
     g_stateInit = false;
+    g_viewHold = 0.f;
 }
 
 // ---------------------------------------------------------------- smoothed camera
-struct Fx { float bobH, bobP, bobZ, bobX; int smPct; int swayPct; int blurPct; };
+struct Fx { float bobH, bobP, bobZ, bobX; int smPct; int swayPct; };
 
-static void Cine(float dt, Entity ent, Ped ped, bool inVeh, bool fp, float sf, const Fx& fx) {
+static void Cine(float dt, Entity ent, bool inVeh, bool fp, float sf, bool lookNow, const Fx& fx) {
     Vector3 tp3 = N::CamPos(), tr3 = N::CamRot();
     V3    tPos = { tp3.x, tp3.y, tp3.z };
     float tYaw = tr3.z, tPitch = tr3.x, tRoll = tr3.y, fov = N::CamFov();
@@ -248,6 +286,12 @@ static void Cine(float dt, Entity ent, Ped ped, bool inVeh, bool fp, float sf, c
         float dy = fabsf(Wrap180(tYaw - g_prevTYaw)), dp = fabsf(tPitch - g_prevTPitch);
         float ex = tPos.x - g_prevTPos.x, ey = tPos.y - g_prevTPos.y, ez = tPos.z - g_prevTPos.z;
         if (dy > 50.f || dp > 40.f || ex * ex + ey * ey + ez * ez > 36.f) g_have = false;
+    }
+    {   // watchdog: you are moving the mouse but the game camera does not move -> hand the camera back
+        bool moved = g_have ? (fabsf(Wrap180(tYaw - g_prevTYaw)) > 0.0005f || fabsf(tPitch - g_prevTPitch) > 0.0005f ||
+                               fabsf(tPos.x - g_prevTPos.x) + fabsf(tPos.y - g_prevTPos.y) > 0.0005f) : true;
+        if (lookNow && !moved) g_frozen += dt; else g_frozen = 0.f;
+        if (g_frozen > 0.6f) { g_frozen = 0.f; ReleaseCam(); g_cooldown = 4.0f; return; }
     }
     g_prevTYaw = tYaw; g_prevTPitch = tPitch; g_prevTPos = tPos;
     if (!g_have) { g_a1Yaw = g_a2Yaw = tYaw; g_a1Pitch = g_a2Pitch = tPitch; g_have = true; }
@@ -297,13 +341,14 @@ static void Cine(float dt, Entity ent, Ped ped, bool inVeh, bool fp, float sf, c
         pos = { pivot.x + o2.x, pivot.y + o2.y, pivot.z + o2.z };
     }
 
-    if (!CAM::DOES_CAM_EXIST(g_cam)) g_cam = CAM::CREATE_CAM("DEFAULT_SCRIPTED_CAMERA", TRUE);
+    if (!g_cam || !CAM::DOES_CAM_EXIST(g_cam)) g_cam = CAM::CREATE_CAM("DEFAULT_SCRIPTED_CAMERA", TRUE);
     CAM::SET_CAM_COORD(g_cam, pos.x, pos.y, pos.z);
     CAM::SET_CAM_ROT(g_cam, pitch, tRoll, yaw, 2);
     CAM::SET_CAM_FOV(g_cam, fov);
+    { const Effect& mb = g_fx[FX_BLUR];                   // a script camera has no motion blur unless we ask for it
+      CAM::SET_CAM_MOTION_BLUR_STRENGTH(g_cam, mb.on ? mb.pct / 100.f * g_blurMax : 0.f); }
     CAM::SET_CAM_NEAR_CLIP(g_cam, fp ? g_nearClipFP : 0.15f);
     CAM::SET_CAM_FAR_CLIP(g_cam, g_farClip);
-    CAM::SET_CAM_MOTION_BLUR_STRENGTH(g_cam, fx.blurPct > 0 ? fx.blurPct / 100.f * g_blurMax : 0.f);
     if (!g_camOn) {
         CAM::SET_CAM_ACTIVE(g_cam, TRUE);
         CAM::RENDER_SCRIPT_CAMS(TRUE, FALSE, 0, TRUE, FALSE);
@@ -323,9 +368,10 @@ static void Update() {
 
     // somebody else (mission camera, character switch...) owns the screen: stay out of the way
     bool ours = g_camOn && N::RenderingCam() == g_cam;
-    if (!N::CamRendering() && !ours) { g_camOn = false; g_have = false; ResetAll(); g_lastPed = 0; return; }
+    if (!N::CamRendering() && !ours) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
+    if (g_camOn && !ours) ReleaseCam();   // the game switched our camera off (view change...): start it again
     if (N::Cutscene() || N::SwitchActive() || N::PlayerDead(pl)) { ReleaseCam(); ResetAll(); g_lastPed = 0; return; }
-    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 2.0f; return; }
+    if (ped != g_lastPed) { ReleaseCam(); ResetAll(); g_lastPed = ped; g_cooldown = 4.0f; return; }
 
     bool inVeh   = N::InVehicle(ped) != 0;
     bool ragdoll = N::Ragdoll(ped) != 0;
@@ -337,13 +383,21 @@ static void Update() {
 
     // first person? (view mode, or the camera sits right at the character's head)
     bool viewFp = inVeh ? (N::VehCamView() == 4) : (N::PedCamView() == 4);
-    {
+    if (g_stateInit && viewFp != g_prevViewFp) g_viewHold = 2.0f;   // view just changed: trust the view mode while the camera glides
+    g_prevViewFp = viewFp;
+    if (g_viewHold > 0.f) { g_viewHold -= dt; g_fpLike = viewFp; }
+    else {
         Vector3 c = N::CamPos(), h = N::Bone(ped, 31086);      // SKEL_Head
         float dx = c.x - h.x, dy = c.y - h.y, dz = c.z - h.z;
         float d2 = dx * dx + dy * dy + dz * dz;
         if (d2 < 0.8f * 0.8f) g_fpLike = true; else if (d2 > 1.4f * 1.4f) g_fpLike = false;
     }
     bool fp = viewFp || g_fpLike;
+
+    bool lookNow = fabsf(N::CtrlNorm(1)) > 0.0001f || fabsf(N::CtrlNorm(2)) > 0.0001f;
+    if (lookNow) g_lookTimer = 0.12f; else if (g_lookTimer > 0.f) g_lookTimer -= dt;
+    bool inputActive = lookNow || g_lookTimer > 0.f;
+    bool moveInput = fabsf(N::CtrlNorm(30)) > 0.1f || fabsf(N::CtrlNorm(31)) > 0.1f;   // you are actually walking
     bool sprintTP = N::CtrlNorm(21) > 0.5f && !inVeh && !fp;
 
     // leave the camera alone while the game transitions (view change, vehicle in/out, sprint start/stop)
@@ -351,7 +405,7 @@ static void Update() {
         float cd = 0.f;
         if (fp != g_prevFp || inVeh != g_prevVeh) cd = 1.2f;
         else if (sprintTP != g_prevSprint)        cd = 1.5f;
-        if (cd > 0.f) { ReleaseCam(); g_cooldown = std::max(g_cooldown, cd); }
+        if (cd > 0.f) { ReleaseCam(); ResetSmoothing(); g_cooldown = std::max(g_cooldown, cd); }
     }
     g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_stateInit = true;
     if (g_cooldown > 0.f) g_cooldown -= dt;
@@ -372,10 +426,10 @@ static void Update() {
         N::ShakeAmp(amp);
     } else StopSway();
 
-    // ---- head bobbing: smooth bob whose phase is locked to the footsteps ----
+    // ---- head bobbing: smooth bob whose phase is gently locked to the footsteps ----
     const Effect& bo = g_fx[FX_BOB];
     bool onFoot  = !inVeh && !ragdoll;
-    bool bobWant = bo.on && bo.pct > 0 && onFoot && fp && !N::Falling(ped) && !aiming && speed > 0.6f;
+    bool bobWant = bo.on && bo.pct > 0 && onFoot && fp && !N::Falling(ped) && !aiming && speed > 0.8f && moveInput;
     float f_cycle = 0.9f + 0.8f * sf;                                   // one cycle = left step + right step
     g_bobPhase = fmodf(g_bobPhase + dt * f_cycle * PI2, PI2);
     if (onFoot) {
@@ -386,38 +440,99 @@ static void Update() {
             if (f.init) {
                 if (zr > f.peak) f.peak = zr; else f.peak = std::max(zr, f.peak - 0.25f * dt);
                 bool lowest = (f.z2 > f.z1 + 0.0005f) && (zr >= f.z1 - 0.0005f);   // the foot just landed
-                if (lowest && (f.peak - f.z1) > 0.04f && (g_time - f.lastStep) > 0.14f) {
+                if (lowest && (f.peak - f.z1) > 0.05f && (g_time - f.lastStep) > 0.14f) {
                     f.lastStep = g_time; f.peak = f.z1;
-                    float target = (i == 0) ? 0.f : PI;                 // left foot lands at 0, right foot at PI
-                    g_bobPhase = fmodf(g_bobPhase + WrapPi(target - g_bobPhase) * 0.4f + PI2, PI2);
+                    if (bobWant && speed > 1.0f)                        // left foot lands at 0, right foot at PI
+                        g_phasePending = WrapPi(((i == 0) ? 0.f : PI) - g_bobPhase);
                 }
             }
             f.z2 = f.z1; f.z1 = zr; f.init = true;
         }
     } else for (auto& f : g_feet) f.init = false;
+    {   // pull the phase toward the footstep gradually (no sudden jumps)
+        if (!bobWant) g_phasePending = 0.f;
+        float take = g_phasePending * std::min(1.f, dt * 6.f);
+        float maxTake = dt * f_cycle * PI2 * 0.3f;               // never speed up / slow down the bob by more than 30%
+        take = std::clamp(take, -maxTake, maxTake);
+        g_bobPhase = fmodf(g_bobPhase + take + PI2, PI2);
+        g_phasePending -= take;
+    }
 
-    g_bobAmp += ((bobWant ? (0.45f + 0.55f * sf) : 0.f) - g_bobAmp) * std::min(1.f, dt * 8.f);
+    g_bobAmp += ((bobWant ? (0.45f + 0.55f * sf) : 0.f) - g_bobAmp) * std::min(1.f, dt * 6.f);
     if (g_bobAmp < 0.002f) g_bobAmp = 0.f;
     float bk = bo.pct / 100.f * g_bobAmp;
     float c1 = cosf(g_bobPhase), c2 = cosf(2.f * g_bobPhase);
     Fx fx;
     fx.bobP = -c2 * g_bobPitchDeg * bk;          // dip at every footstep, rise in between
     fx.bobH =  c1 * g_bobHeadDeg  * bk;          // lean toward the planted foot
-    fx.bobZ = -c2 * g_bobVertM    * bk;
+    fx.bobZ = -c2 * g_bobVertM    * bk;          // (cinematic mode only)
     fx.bobX = -c1 * g_bobLatM     * bk;
 
-    // ---- smoothed camera (smoothing + bobbing + blur) ----
     const Effect& sm = g_fx[FX_SMOOTH];
-    const Effect& bl = g_fx[FX_BLUR];
     fx.smPct   = (sm.on && sm.pct > 0) ? sm.pct : 0;
     fx.swayPct = sw.on ? sw.pct : 0;
-    fx.blurPct = bl.on ? bl.pct : 0;
+    bool fpOff = fp && !g_fpEffects;
 
-    g_aimBlend += ((aiming ? 1.f : 0.f) - g_aimBlend) * std::min(1.f, dt * 10.f);
-    bool wantCam = (fx.smPct > 0 || g_bobAmp > 0.f) && g_cooldown <= 0.f && !sprintTP && !ragdoll &&
-                   !(fp && !g_fpEffects) && !(aiming && g_aimBlend > 0.99f);
-    if (wantCam) Cine(dt, ent, ped, inVeh, fp, sf, fx);
-    else ReleaseCam();
+    // ================= Cinematic: smoothed copy of the game camera =================
+    if (g_smoothMode == 2) {
+        g_aimBlend += ((aiming ? 1.f : 0.f) - g_aimBlend) * std::min(1.f, dt * 10.f);
+        bool wantCam = (fx.smPct > 0 || g_bobAmp > 0.f) && g_cooldown <= 0.f && !sprintTP && !ragdoll &&
+                       !fpOff && !(aiming && g_aimBlend > 0.99f);
+        if (wantCam) Cine(dt, ent, inVeh, fp, sf, lookNow, fx);
+        else ReleaseCam();
+        return;
+    }
+
+    // ================= Compatible: small corrections written to the game camera =================
+    if (g_camOn || g_cam) ReleaseCam();
+    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff) { ResetSmoothing(); return; }
+
+    bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
+    Vector3 rot = N::CamRot();
+    float yaw = rot.z, pitch = rot.x;
+    bool pinFP = fp && !inVeh && g_bobAmp > 0.f;           // first person on foot: the camera only moves with your input
+
+    float dYaw = 0.f, dPitch = 0.f, pinY = 0.f, pinP = 0.f;
+    if (g_havePrev) {
+        float rawY = Wrap180(yaw - g_expYaw), rawP = pitch - g_expPitch;
+        if (fabsf(rawY) > 30.f || fabsf(rawP) > 30.f) {    // look-behind / cut / teleport: don't touch
+            ResetSmoothing(); g_cooldown = std::max(g_cooldown, 0.5f); smoothActive = false;
+        } else if (inputActive) {                          // only your own look input gets smoothed
+            dYaw = rawY; dPitch = rawP;
+        } else if (pinFP) {                                // no input: undo any slow drift while bobbing
+            pinY = -rawY; pinP = -rawP;
+        }
+    }
+
+    float corrYaw = 0.f, corrPitch = 0.f;
+    if (smoothActive) {
+        float kk    = fx.smPct / 100.f;
+        float alpha = 1.f - expf(-dt / (powf(kk, 1.6f) * g_maxLagSec + 0.001f));
+        float inP   = g_smoothPitch ? dPitch : 0.f;
+        g_holdYaw += dYaw; g_holdPitch += inP;
+        float r1Y = g_holdYaw * alpha, r1P = g_holdPitch * alpha;
+        g_holdYaw -= r1Y; g_holdPitch -= r1P;
+        g_hold2Yaw += r1Y; g_hold2Pitch += r1P;
+        float r2Y = g_hold2Yaw * alpha, r2P = g_hold2Pitch * alpha;
+        g_hold2Yaw -= r2Y; g_hold2Pitch -= r2P;
+        corrYaw = r2Y - dYaw; corrPitch = r2P - inP;
+    } else {
+        corrYaw = g_holdYaw + g_hold2Yaw; corrPitch = g_holdPitch + g_hold2Pitch;
+        g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
+    }
+    corrYaw   += (fx.bobH - g_prevBobH) + pinY;
+    corrPitch += (fx.bobP - g_prevBobP) + pinP;
+    g_prevBobH = fx.bobH; g_prevBobP = fx.bobP;
+
+    float cY = corrYaw + g_carryYaw, cP = corrPitch + g_carryPitch;
+    bool wy = fabsf(cY) > 0.002f, wp = fabsf(cP) > 0.002f;   // only touch what is needed
+    if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
+    if (wp) N::SetRelPitch(std::clamp(N::RelPitch() + cP, -89.f, 89.f));
+    g_expYaw   = wy ? Wrap180(yaw + cY) : yaw;
+    g_expPitch = wp ? std::clamp(pitch + cP, -89.f, 89.f) : pitch;
+    g_carryYaw   = wy ? 0.f : cY;
+    g_carryPitch = wp ? 0.f : cP;
+    g_havePrev = true;
 }
 
 // ---------------------------------------------------------------- menu
@@ -433,11 +548,12 @@ static void DrawMenu() {
         if (row == g_sel) N::DrawRect(x + w / 2, ry + 0.022f, w - 0.01f, rowH - 0.004f, 255, 255, 255, 40);
         char line[96];
 
-        if (row == ROW_TYPE) {                                   // sway type: its own option
-            N::Text("Sway Type", x + 0.01f, ry, 0.34f, 255, 220, 120);
-            N::Text("change with Num4 / Num6", x + 0.01f, ry + 0.022f, 0.22f, 180, 180, 180);
-            sprintf_s(line, "< %s >", g_swayType);
-            N::Text(line, x + 0.13f, ry, 0.27f, 255, 255, 255);
+        if (row == ROW_TYPE || row == ROW_MODE) {                // selector rows
+            bool mode = (row == ROW_MODE);
+            N::Text(mode ? "Smoothing Mode" : "Sway Type", x + 0.01f, ry, 0.34f, 255, 220, 120);
+            N::Text(mode ? "Cinematic drops QuantV effects" : "change with Num4 / Num6", x + 0.01f, ry + 0.022f, 0.22f, 180, 180, 180);
+            sprintf_s(line, "< %s >", mode ? (g_smoothMode == 2 ? "Cinematic" : "Compatible") : g_swayType);
+            N::Text(line, x + (mode ? 0.17f : 0.13f), ry, 0.27f, 255, 255, 255);
             continue;
         }
         int i = kRowFx[row];
