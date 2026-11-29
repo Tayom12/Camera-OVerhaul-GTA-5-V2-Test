@@ -73,8 +73,8 @@ namespace N {
 
 // ---------------------------------------------------------------- settings
 enum { FX_SMOOTH = 0, FX_SWAY = 1, FX_BOB = 2, FX_COUNT = 3 };
-enum { ROW_SMOOTH = 0, ROW_SWAY = 1, ROW_TYPE = 2, ROW_BOB = 3, ROW_COUNT = 4 };
-static const int kRowFx[ROW_COUNT] = { FX_SMOOTH, FX_SWAY, -1, FX_BOB };   // -1 = selector row (sway type)
+enum { ROW_SMOOTH = 0, ROW_SWAY = 1, ROW_TYPE = 2, ROW_BOB = 3, ROW_METHOD = 4, ROW_COUNT = 5 };
+static const int kRowFx[ROW_COUNT] = { FX_SMOOTH, FX_SWAY, -1, FX_BOB, -1 };   // -1 = selector row (sway type)
 struct Effect { bool on; int pct; };
 
 static HMODULE g_module;
@@ -163,6 +163,7 @@ static void CycleShakeType(int dir) {
 }
 
 // ---------------------------------------------------------------- keyboard
+static void CycleMethod(int dir);
 static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
     if (isUp) return;
     if ((int)key == g_menuKey) { if (!wasDown) g_menu = !g_menu; return; }
@@ -175,6 +176,7 @@ static void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL isUp) {
     case VK_NUMPAD6: case VK_NUMPAD4: {
         int dir = (key == VK_NUMPAD6) ? +1 : -1;
         if (g_sel == ROW_TYPE) { if (!wasDown) CycleShakeType(dir); }
+        else if (g_sel == ROW_METHOD) { if (!wasDown) CycleMethod(dir); }
         else e->pct = std::clamp(e->pct + dir * 5, 0, 100);
         break;
     }
@@ -261,12 +263,23 @@ static int PickSource() {
     return -1;
 }
 
+static int g_method = 0;                                   // test switch (F10 menu): 0 = auto, 1 = input only (never writes the camera), 2 = camera only
+static const char* kMethodNames[3] = { "Auto", "Input only", "Camera only" };
+
 static void ResetSmoothing() {
     g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false;
     g_wValidH = g_wValidP = false;
     g_havePrev = false;
     g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
     g_carryYaw = g_carryPitch = 0.f;
+}
+
+static void CycleMethod(int dir) {
+    g_method = (g_method + dir + 3) % 3;
+    ResetSmoothing();
+    for (int i = 0; i < NSRC; ++i) { g_sGood[i] = g_sBad[i] = 0; g_sDead[i] = false; }
+    g_valN = 0; g_fbCount = g_hwCount = 0;
+    g_inpMode = (g_method == 2) ? 2 : 0;                    // camera only: skip input mode;  otherwise test the input sources again
 }
 
 // the learned "degrees per unit of look input" differs between first / third person and foot / vehicle,
@@ -449,6 +462,7 @@ static void Update() {
     if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || (g_gameFxHold > 0.f && !(g_inputSmoothing && g_inpMode == 1))) { ResetSmoothing(); return; }
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
+    if (g_method == 1 && g_inpMode != 1) smoothActive = false;   // "input only": never fall back to writing the camera
     Vector3 rot = N::CamRot();
     // vehicle: the world angle also moves with the vehicle -> use angles relative to the vehicle
     bool useRel = inVeh;
@@ -459,9 +473,9 @@ static void Update() {
 
     // ---- input smoothing: feed the game a smoothed look value instead of writing to the camera. A camera write makes the game
     // treat the frame as a camera cut (motion blur + QuantV effects switch off, zoom blends snap); a changed input does not.
-    if (g_inputSmoothing && g_inpMode == 0 && fabsf(ctrlY) > 0.05f) {       // before injecting: which raw sources follow the real mouse?
+    if (g_inputSmoothing && g_inpMode == 0 && fabsf(ctrlY) > 0.02f) {       // before injecting: which raw sources follow the real mouse?
         for (int i = 0; i < NSRC; ++i)
-            if (fabsf(SrcVal(i) - ctrlY) < 0.3f * fabsf(ctrlY) + 0.02f) ++g_sGood[i]; else ++g_sBad[i];
+            if (fabsf(SrcVal(i) - ctrlY) < 0.3f * fabsf(ctrlY) + 0.006f) ++g_sGood[i]; else ++g_sBad[i];
         ++g_valN;
         float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
         if (g_valN >= 40 && fabsf(kref) > 0.01f) {
@@ -552,7 +566,7 @@ static void Update() {
         const bool probation = (g_hwCount < 8);
         if (probation) alpha = 1.f;
         // is the raw source really your hardware, or does it just return what we injected last frame?
-        if (fabsf(g_vPrev1) > 0.05f) {
+        if (fabsf(g_vPrev1) > 0.02f) {
             float dd = fabsf(rawH - g_vPrev1);
             if (dd < 0.02f * fabsf(g_vPrev1)) ++g_fbCount; else if (dd > 0.1f * fabsf(g_vPrev1)) ++g_hwCount;
         }
@@ -604,6 +618,13 @@ static void DrawMenu() {
         if (row == g_sel) N::DrawRect(x + w / 2, ry + 0.022f, w - 0.01f, rowH - 0.004f, 255, 255, 255, 40);
         char line[96];
 
+        if (row == ROW_METHOD) {                                 // temporary test row
+            N::Text("Smoothing method (test)", x + 0.01f, ry, 0.34f, 255, 220, 120);
+            N::Text("change with Num4 / Num6", x + 0.01f, ry + 0.022f, 0.22f, 180, 180, 180);
+            sprintf_s(line, "< %s >", kMethodNames[g_method]);
+            N::Text(line, x + 0.17f, ry, 0.27f, 255, 255, 255);
+            continue;
+        }
         if (row == ROW_TYPE) {                                   // selector row
             N::Text("Sway Type", x + 0.01f, ry, 0.34f, 255, 220, 120);
             N::Text("change with Num4 / Num6", x + 0.01f, ry + 0.022f, 0.22f, 180, 180, 180);
