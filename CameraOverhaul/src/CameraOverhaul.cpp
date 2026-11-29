@@ -48,6 +48,7 @@ namespace N {
     inline float RelPitch()             { return CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH(); }
     inline void  SetRelHeading(float h) { CAM::SET_GAMEPLAY_CAM_RELATIVE_HEADING(h); }
     inline void  SetRelPitch(float p)   { CAM::SET_GAMEPLAY_CAM_RELATIVE_PITCH(p, 1.0f); }
+    inline void  CtrlSet(int c, float v) { invoke<Void>(0xE8A25867FBA3B05EULL, 0, c, v); }   // SET_CONTROL_VALUE_NEXT_FRAME
     inline void  ShakeStart(char* t, float a) { CAM::SHAKE_GAMEPLAY_CAM(t, a); }
     inline void  ShakeAmp(float a)      { CAM::SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(a); }
     inline void  ShakeStop()            { CAM::STOP_GAMEPLAY_CAM_SHAKING(TRUE); }
@@ -86,6 +87,7 @@ static const int kShakeCount = (int)(sizeof(kShakeTypes) / sizeof(kShakeTypes[0]
 static int   g_menuKey      = VK_F10;
 static int   g_smoothPitch  = 0;       // compatible mode: also smooth up/down (can drift)
 static int   g_smoothSprint = 0;       // compatible mode: keep smoothing while sprinting in third person
+static int   g_inputSmoothing = 1;      // 1 = smooth the look INPUT (no camera writes, keeps motion blur + QuantV), 0 = old camera nudging
 static float g_maxLagSec    = 0.30f;   // smoothing time constant per stage at 100% (2 stages)
 static int   g_fpEffects    = 1;       // smoothing + bobbing in first person (0 = leave first person untouched)
 static char  g_swayType[48] = "DRUNK_SHAKE";
@@ -120,6 +122,7 @@ static void LoadIni() {
         return (float)atof(buf);
     };
     g_maxLagSec    = f("SmoothingMaxLagSeconds", g_maxLagSec);
+    g_inputSmoothing = GetPrivateProfileIntA("Tuning", "InputSmoothing", 1, g_iniPath);
     g_fpEffects    = GetPrivateProfileIntA("Tuning", "FirstPersonEffects", 1, g_iniPath);
     g_smoothPitch  = GetPrivateProfileIntA("Tuning", "SmoothPitch", 0, g_iniPath);
     g_smoothSprint = GetPrivateProfileIntA("Tuning", "SmoothWhileSprinting", 0, g_iniPath);
@@ -215,7 +218,16 @@ static float g_lookTimer = 0.f;
 
 static void StopSway() { if (g_shaking) { N::ShakeStop(); g_shaking = false; } g_swayAmp = 0.f; }
 
+// input smoothing: the smoothed look value is fed to the game as its look input instead of writing to the camera
+static int   g_inpMode = 0;            // 0 = checking the raw input source (old smoothing meanwhile), 1 = active, 2 = unavailable
+static int   g_valGood = 0, g_valBad = 0;
+static float g_inS1 = 0.f, g_inS2 = 0.f, g_vPrev1 = 0.f, g_vPrev2 = 0.f, g_prevYawInj = 0.f;
+static float g_ixy1 = 0.f, g_ixx1 = 0.f, g_ixy2 = 0.f, g_ixx2 = 0.f;
+static bool  g_havePrevYawInj = false, g_prevUseRel = false;
+static float g_vehTransit = 0.f;
+
 static void ResetSmoothing() {
+    g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false;
     g_havePrev = false;
     g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
     g_carryYaw = g_carryPitch = 0.f;
@@ -232,7 +244,8 @@ static void ResetAll() {
     ResetSmoothing();
     ResetGains();
     g_spP = g_spPv = 0.f; g_stepTimer = 0.f; g_nextFoot = 0;
-    g_haveDist = false; g_distRate = 0.f; g_gameFxHold = 0.f; g_shakeMiss = 0;
+    g_haveDist = false; g_distRate = 0.f; g_gameFxHold = 0.f; g_shakeMiss = 0; g_vehTransit = 0.f;
+    g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
     g_prevBobP = g_prevBobH = 0.f;
     g_phasePending = 0.f;
     for (auto& f : g_feet) f.init = false;
@@ -307,17 +320,20 @@ static void Update() {
     bool moveInput = fabsf(N::CtrlNorm(30)) > 0.1f || fabsf(N::CtrlNorm(31)) > 0.1f;   // you are actually walking
     bool sprintTP = N::CtrlNorm(21) > 0.5f && !inVeh && !fp;
 
-    // game-driven camera zoom (sprint pull-back, jump, zoom back in): writing to the game camera cancels its blend,
-    // so in compatible mode we stay out until it has settled
+    // game-driven camera zoom (sprint pull-back, jump, vehicle in/out): writing to the game camera snaps its blend,
+    // so with the old camera-writing smoothing we stay out until it has settled
     {
+        if (inVeh != g_prevVeh) { g_vehTransit = 3.0f; g_haveDist = false; }   // getting in / out of a vehicle
+        else if (g_vehTransit > 0.f) g_vehTransit -= dt;
         Vector3 cc = N::CamPos(), ec = N::Coords(ent);
         float gx = cc.x - ec.x, gy = cc.y - ec.y, gz = cc.z - ec.z;
         float dist = sqrtf(gx * gx + gy * gy + gz * gz);
         float rate = (g_haveDist && dt > 0.004f) ? (dist - g_prevDist) / dt : 0.f;
         g_prevDist = dist; g_haveDist = true;
         g_distRate += (rate - g_distRate) * std::min(1.f, dt * 12.f);
-        bool gfx = !inVeh && !fp && (PED::IS_PED_JUMPING(ped) != 0 || N::Falling(ped) ||
-                                     (sprintTP && !g_smoothSprint) || fabsf(g_distRate) > 1.5f);
+        bool zooming = fabsf(g_distRate) > (inVeh ? 3.0f : 1.5f);
+        bool gfx = !fp && (zooming || g_vehTransit > 2.5f || (g_vehTransit > 0.f && fabsf(g_distRate) > 0.4f) ||
+                           (!inVeh && (PED::IS_PED_JUMPING(ped) != 0 || N::Falling(ped) || (sprintTP && !g_smoothSprint))));
         if (gfx) g_gameFxHold = 0.35f; else if (g_gameFxHold > 0.f) g_gameFxHold -= dt;
     }
 
@@ -325,9 +341,9 @@ static void Update() {
     if (g_stateInit) {
         float cd = 0.f;
         if (inVeh != g_prevVeh) cd = 0.5f;
-        else if (fp != g_prevFp) cd = 0.1f;                 // first <-> third person
+        else if (fp != g_prevFp) cd = 0.01f;                // first <-> third person
         else if (sprintTP != g_prevSprint)        cd = 0.3f;
-        if (view != g_prevView) cd = std::max(cd, 0.1f);   // V pressed: let the game do its own camera transition untouched
+        if (view != g_prevView) cd = std::max(cd, 0.01f);   // V pressed: let the game do its own camera transition untouched
         if (cd > 0.f) { ResetSmoothing(); ResetGains(); g_cooldown = std::max(g_cooldown, cd); }
     }
     g_prevFp = fp; g_prevVeh = inVeh; g_prevSprint = sprintTP; g_prevView = view; g_stateInit = true;
@@ -392,13 +408,30 @@ static void Update() {
     bool fpOff = fp && !g_fpEffects;
 
     // ================= Compatible: small corrections written to the game camera =================
-    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || g_gameFxHold > 0.f) { ResetSmoothing(); return; }
+    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || (g_gameFxHold > 0.f && !(g_inputSmoothing && g_inpMode == 1))) { ResetSmoothing(); return; }
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
-    float yaw = inVeh ? N::RelHeading() : rot.z, pitch = inVeh ? N::RelPitch() : rot.x;   // in a vehicle the world angle also moves with the vehicle
+    // vehicle: the world angle also moves with the vehicle; sway on: the world angle also contains the shake -> use angles relative to the ped / vehicle
+    bool useRel = inVeh || (fp && g_shaking);
+    if (useRel != g_prevUseRel) { g_prevUseRel = useRel; g_havePrev = false; g_havePrevYawInj = false; }
+    float yaw = useRel ? N::RelHeading() : rot.z, pitch = useRel ? N::RelPitch() : rot.x;
     float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);               // look input of THIS frame (the camera has not moved with it yet)
-    bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
+    bool pinFP = fp && !inVeh && g_bobAmp > 0.f;                         // first person on foot: the camera only moves with your input
+
+    // ---- input smoothing: feed the game a smoothed look value instead of writing to the camera. A camera write makes the game
+    // treat the frame as a camera cut (motion blur + QuantV effects switch off, zoom blends snap); a changed input does not.
+    float rawLR = std::clamp(N::CtrlNorm(6) - N::CtrlNorm(5), -1.f, 1.f);   // left/right-only look controls: not touched by our injection into control 1
+    if (g_inputSmoothing && g_inpMode == 0 && fabsf(ctrlY) > 0.05f) {       // is that independent source trustworthy?
+        if (fabsf(rawLR - ctrlY) < 0.3f * fabsf(ctrlY) + 0.02f) ++g_valGood; else ++g_valBad;
+        float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
+        if (g_valGood >= 40 && g_valGood >= g_valBad * 9 && fabsf(kref) > 0.01f) {
+            g_inpMode = 1; ResetSmoothing(); g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
+        } else if (g_valBad >= 40 && g_valBad * 9 > g_valGood) g_inpMode = 2;
+    }
+    const bool injectOk = g_inputSmoothing && g_inpMode == 1;
+    const float kRefY = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
+    const bool injectNow = injectOk && smoothActive;
 
     float dYaw = 0.f, dPitch = 0.f, pinY = 0.f, pinP = 0.f;
     if (g_havePrev) {
@@ -409,7 +442,7 @@ static void Update() {
             // learn how many degrees one unit of look input turns the camera (least squares, ~2 s memory):
             // last frame's input against how far the camera actually turned
             float lam = expf(-dt / 2.f);
-            if (fabsf(g_ctrlYPrev) > 0.01f && fabsf(rawY) < 25.f) { g_sxyY = g_sxyY * lam + g_ctrlYPrev * rawY;  g_sxxY = g_sxxY * lam + g_ctrlYPrev * g_ctrlYPrev; }
+            if (!injectNow && fabsf(g_ctrlYPrev) > 0.01f && fabsf(rawY) < 25.f) { g_sxyY = g_sxyY * lam + g_ctrlYPrev * rawY;  g_sxxY = g_sxxY * lam + g_ctrlYPrev * g_ctrlYPrev; }
             if (fabsf(g_ctrlPPrev) > 0.01f && fabsf(rawP) < 25.f) { g_sxyP = g_sxyP * lam + g_ctrlPPrev * rawP;  g_sxxP = g_sxxP * lam + g_ctrlPPrev * g_ctrlPPrev; }
             if (inputActive) {                             // only your own look input gets smoothed
                 if (g_feedFwd) {
@@ -420,6 +453,7 @@ static void Update() {
                     dYaw   = std::clamp(kY * ctrlY, -30.f, 30.f);
                     dPitch = std::clamp(kP * ctrlP, -30.f, 30.f);
                 } else { dYaw = rawY; dPitch = rawP; }
+                if (injectOk) dYaw = 0.f;                  // yaw is smoothed through the input instead
             } else if (pinFP) {                            // no input: undo any slow drift while bobbing
                 pinY = -rawY; pinP = -rawP;
             }
@@ -458,13 +492,38 @@ static void Update() {
     g_carryYaw   = wy ? 0.f : cY;
     g_carryPitch = wp ? 0.f : cP;
     g_havePrev = true;
+
+    if (injectNow && smoothActive) {
+        float kk    = fx.smPct / 100.f;
+        float alpha = 1.f - expf(-dt / (powf(kk, 1.6f) * g_maxLagSec + 0.001f));
+        g_inS1 += (rawLR - g_inS1) * alpha;
+        g_inS2 += (g_inS1 - g_inS2) * alpha;
+        N::CtrlSet(1, g_inS2);                              // the game turns the camera with this next frame
+        // does the game really turn the camera by what we inject? compare the camera movement with what we injected 1 / 2 frames ago
+        if (g_havePrevYawInj) {
+            float mv = Wrap180(yaw - g_prevYawInj);
+            if (fabsf(mv) < 25.f) {
+                if (fabsf(g_vPrev1) > 0.05f) { g_ixy1 += g_vPrev1 * mv; g_ixx1 += g_vPrev1 * g_vPrev1; }
+                if (fabsf(g_vPrev2) > 0.05f) { g_ixy2 += g_vPrev2 * mv; g_ixx2 += g_vPrev2 * g_vPrev2; }
+            }
+        }
+        g_prevYawInj = yaw; g_havePrevYawInj = true;
+        g_vPrev2 = g_vPrev1; g_vPrev1 = g_inS2;
+        if ((g_ixx1 > 0.4f || g_ixx2 > 0.4f) && fabsf(kRefY) > 0.01f) {
+            float r1 = (g_ixx1 > 0.05f) ? (g_ixy1 / g_ixx1) / kRefY : 0.f;
+            float r2 = (g_ixx2 > 0.05f) ? (g_ixy2 / g_ixx2) / kRefY : 0.f;
+            bool ok = (r1 > 0.5f && r1 < 1.6f) || (r2 > 0.5f && r2 < 1.6f);
+            g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
+            if (!ok) { g_inpMode = 2; ResetSmoothing(); }   // the game ignores / doubles our input: back to the old smoothing
+        }
+    } else { g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false; }
 }
 
 // ---------------------------------------------------------------- menu
 static void DrawMenu() {
     if (!g_menu) return;
     const float x = 0.02f, y = 0.05f, w = 0.27f, rowH = 0.052f;
-    float total = 0.045f + rowH * ROW_COUNT + 0.06f;
+    float total = 0.045f + rowH * ROW_COUNT + 0.08f;
     N::DrawRect(x + w / 2, y + total / 2, w, total, 0, 0, 0, 170);
     N::Text("CAMERA OVERHAUL", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
 
@@ -497,6 +556,11 @@ static void DrawMenu() {
     N::Text("Num8/2 select   Num4/6 change   Num+/- 1%", x + 0.01f, fy, 0.22f, 200, 200, 200);
     N::Text(GetTickCount() < g_savedMsgUntil ? "Saved to ini" : "Num5 on/off   Num0 save   F10 close",
             x + 0.01f, fy + 0.02f, 0.22f, 200, 200, 200);
+    N::Text(!g_inputSmoothing ? "Smoothing: camera mode (old)" :
+            g_inpMode == 1 ? "Smoothing: input mode (keeps blur)" :
+            g_inpMode == 2 ? "Smoothing: camera mode (input mode unavailable)" :
+                             "Smoothing: testing input source - move the mouse",
+            x + 0.01f, fy + 0.04f, 0.22f, 255, 220, 120);
 }
 
 // ---------------------------------------------------------------- entry
