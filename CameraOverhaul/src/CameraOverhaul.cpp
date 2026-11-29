@@ -55,6 +55,7 @@ namespace N {
     inline void  ShakeAmp(float a)      { CAM::SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(a); }
     inline void  ShakeStop()            { CAM::STOP_GAMEPLAY_CAM_SHAKING(TRUE); }
     inline BOOL  IsShaking()            { return CAM::IS_GAMEPLAY_CAM_SHAKING(); }
+    inline int   TcmIndex()             { return invoke<int>(0xFDF3D97C674AFB66ULL); }   // GET_TIMECYCLE_MODIFIER_INDEX (log only)
 
     inline void  DrawRect(float x, float y, float w, float h, int r, int g, int b, int a)
                                         { invoke<Void>(0x3A618A217E5154F0ULL, x, y, w, h, r, g, b, a); }
@@ -79,12 +80,20 @@ static HMODULE g_module;
 static char    g_iniPath[MAX_PATH];
 static char    g_logPath[MAX_PATH];
 static int     g_logLines = 0;
-static void Log(const char* fmt, ...) {          // small diagnostic log next to the ini (mode changes only, max 60 lines)
-    if (g_logLines >= 60 || !g_logPath[0]) return;
+static const char* kBuild = __DATE__ " " __TIME__;
+static void Log(const char* fmt, ...) {          // diagnostic log next to the ini (falls back to the temp folder), max 400 lines
+    if (g_logLines >= 400) return;
+    char line[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof(line), fmt, ap); va_end(ap);
     FILE* fp = nullptr;
-    if (fopen_s(&fp, g_logPath, "a") != 0 || !fp) return;
-    va_list ap; va_start(ap, fmt); vfprintf(fp, fmt, ap); va_end(ap);
-    fputc('\n', fp); fclose(fp); ++g_logLines;
+    if (g_logPath[0]) fopen_s(&fp, g_logPath, "a");
+    if (!fp) {
+        char tmp[MAX_PATH];
+        DWORD n = GetTempPathA(MAX_PATH, tmp);
+        if (n > 0 && n < MAX_PATH - 24) { strcat_s(tmp, "CameraOverhaul.log"); fopen_s(&fp, tmp, "a"); }
+    }
+    if (!fp) return;
+    fprintf(fp, "%s\n", line); fclose(fp); ++g_logLines;
 }
 static Effect  g_fx[FX_COUNT] = { {true, 40}, {true, 50}, {true, 50} };
 static const char* kSection[FX_COUNT] = { "Smoothing", "Sway", "HeadBobbing" };
@@ -229,6 +238,12 @@ static float g_sxyY = 0.f, g_sxxY = 0.f, g_sxyP = 0.f, g_sxxP = 0.f; // learned 
 static float g_prevBobP, g_prevBobH;
 static float g_lookTimer = 0.f;
 
+// diagnostics: only written to the log, they never change what the mod does
+static int   g_dbgFrames = 0, g_dbgMove = 0, g_dbgWrites = 0, g_dbgInject = 0, g_dbgWhy[9] = { 0 };
+static int   g_dbgView = -9, g_dbgFp = 0, g_dbgVeh = 0, g_dbgLastTcm = -99999, g_dbgTcmLogs = 0;
+static float g_dbgTimer = 0.f, g_dbgMaxY = 0.f, g_dbgMaxLR = 0.f;
+static int   g_dbgChk = 0;
+
 static void StopSway() { if (g_shaking) { N::ShakeStop(); g_shaking = false; } g_swayAmp = 0.f; }
 
 // input smoothing: the smoothed look value is fed to the game as its look input instead of writing to the camera
@@ -241,6 +256,24 @@ static float g_vehTransit = 0.f, g_noHoldTimer = 0.f;
 static int   g_src = 0, g_fbCount = 0, g_hwCount = 0;        // raw look source: 0 = look-right/left-only controls, 1 = disabled-control read
 static float g_wH = 0.f, g_wP = 0.f, g_wAge = 0.f;           // what we last wrote ourselves (never re-read: the getter may contain the shake)
 static bool  g_wValidH = false, g_wValidP = false;
+
+static void Heartbeat(float dt) {
+    int tcm = N::TcmIndex();
+    if (tcm != g_dbgLastTcm && g_dbgTcmLogs < 80) {
+        ++g_dbgTcmLogs;
+        Log("timecycle modifier index %d -> %d (mouse look: %s)", g_dbgLastTcm, tcm, fabsf(N::CtrlNorm(1)) > 0.0001f ? "moving" : "idle");
+    }
+    g_dbgLastTcm = tcm;
+    g_dbgTimer += dt;
+    if (g_dbgTimer < 3.f) return;
+    g_dbgTimer = 0.f;
+    float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
+    Log("hb t=%.0f frames=%d why[run=%d cooldown=%d sprint=%d fpoff=%d hold=%d nocam=%d switch=%d pause=%d] mouse>0.05=%d max|look|=%.3f max|lookLRonly|=%.3f camwrites=%d inject=%d mode=%d src=%d good=%d bad=%d kref=%.3f tcm=%d view=%d fp=%d veh=%d",
+        g_time, g_dbgFrames, g_dbgWhy[0], g_dbgWhy[1], g_dbgWhy[2], g_dbgWhy[3], g_dbgWhy[4], g_dbgWhy[5], g_dbgWhy[6], g_dbgWhy[7],
+        g_dbgMove, g_dbgMaxY, g_dbgMaxLR, g_dbgWrites, g_dbgInject, g_inpMode, g_src, g_valGood, g_valBad, kref, tcm, g_dbgView, g_dbgFp, g_dbgVeh);
+    g_dbgFrames = g_dbgMove = g_dbgWrites = g_dbgInject = 0; g_dbgMaxY = g_dbgMaxLR = 0.f;
+    for (int i = 0; i < 9; ++i) g_dbgWhy[i] = 0;
+}
 
 static void ResetSmoothing() {
     g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false;
@@ -296,19 +329,20 @@ struct Fx { float bobH, bobP; int smPct; int swayPct; };
 static void Update() {
     float dt = std::min(N::FrameTime(), 0.1f);
     if (dt <= 0.f) return;
-    if (N::PauseMenu()) return;
+    if (N::PauseMenu()) { ++g_dbgWhy[7]; return; }
     g_time += dt;
+    ++g_dbgFrames; Heartbeat(dt);
 
     Player pl  = N::PlayerId();
     Ped    ped = N::PlayerPed();
 
     // character switch / cutscene / death / new character: forget everything and start clean
-    if (N::Cutscene() || N::SwitchActive()) { ResetAll(); g_lastPed = 0; return; }
-    if (N::PlayerDead(pl)) { ResetAll(); g_lastPed = 0; return; }
-    if (ped != g_lastPed) { ResetAll(); g_lastPed = ped; g_cooldown = 1.0f; return; }
+    if (N::Cutscene() || N::SwitchActive()) { ++g_dbgWhy[6]; ResetAll(); g_lastPed = 0; return; }
+    if (N::PlayerDead(pl)) { ++g_dbgWhy[6]; ResetAll(); g_lastPed = 0; return; }
+    if (ped != g_lastPed) { ++g_dbgWhy[6]; ResetAll(); g_lastPed = ped; g_cooldown = 1.0f; return; }
 
     // somebody else (mission camera...) owns the screen: stay out of the way
-    if (!N::CamRendering()) { ResetSmoothing(); return; }
+    if (!N::CamRendering()) { ++g_dbgWhy[5]; ResetSmoothing(); return; }
 
     bool inVeh   = N::InVehicle(ped) != 0;
     bool ragdoll = N::Ragdoll(ped) != 0;
@@ -330,6 +364,7 @@ static void Update() {
         if (d2 < 0.8f * 0.8f) g_fpLike = true; else if (d2 > 1.4f * 1.4f) g_fpLike = false;
     }
     bool fp = viewFp || g_fpLike;
+    g_dbgView = view; g_dbgFp = fp ? 1 : 0; g_dbgVeh = inVeh ? 1 : 0;
 
     bool lookNow = fabsf(N::CtrlNorm(1)) > 0.0001f || fabsf(N::CtrlNorm(2)) > 0.0001f;
     if (lookNow) g_lookTimer = 0.12f; else if (g_lookTimer > 0.f) g_lookTimer -= dt;
@@ -427,7 +462,11 @@ static void Update() {
     bool fpOff = fp && !g_fpEffects;
 
     // ================= Compatible: small corrections written to the game camera =================
-    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || (g_gameFxHold > 0.f && !(g_inputSmoothing && g_inpMode == 1))) { ResetSmoothing(); return; }
+    if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || (g_gameFxHold > 0.f && !(g_inputSmoothing && g_inpMode == 1))) {
+        ++g_dbgWhy[g_cooldown > 0.f ? 1 : (sprintTP && !g_smoothSprint) ? 2 : fpOff ? 3 : 4];
+        ResetSmoothing(); return;
+    }
+    ++g_dbgWhy[0];
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
@@ -435,12 +474,14 @@ static void Update() {
     bool useRel = inVeh;
     if (useRel != g_prevUseRel) { g_prevUseRel = useRel; g_havePrev = false; g_havePrevYawInj = false; }
     float yaw = useRel ? N::RelHeading() : rot.z, pitch = useRel ? N::RelPitch() : rot.x;
-    float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);               // look input of THIS frame (the camera has not moved with it yet)
+    float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);
+    if (fabsf(ctrlY) > 0.05f) ++g_dbgMove;               // look input of THIS frame (the camera has not moved with it yet)
     bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
 
     // ---- input smoothing: feed the game a smoothed look value instead of writing to the camera. A camera write makes the game
     // treat the frame as a camera cut (motion blur + QuantV effects switch off, zoom blends snap); a changed input does not.
-    float rawLR = std::clamp(N::CtrlNorm(6) - N::CtrlNorm(5), -1.f, 1.f);   // left/right-only look controls: not touched by our injection into control 1
+    float rawLR = std::clamp(N::CtrlNorm(6) - N::CtrlNorm(5), -1.f, 1.f);
+    g_dbgMaxY = std::max(g_dbgMaxY, fabsf(ctrlY)); g_dbgMaxLR = std::max(g_dbgMaxLR, fabsf(rawLR));   // left/right-only look controls: not touched by our injection into control 1
     if (g_inputSmoothing && g_inpMode == 0 && fabsf(ctrlY) > 0.05f) {       // is that independent source trustworthy?
         if (fabsf(rawLR - ctrlY) < 0.3f * fabsf(ctrlY) + 0.02f) ++g_valGood; else ++g_valBad;
         float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
@@ -514,8 +555,8 @@ static void Update() {
     if (g_wAge > 1.0f) { g_wValidH = g_wValidP = false; g_wAge = 0.f; }
     float baseH = (!inputActive && g_wValidH) ? g_wH : N::RelHeading();
     float baseP = (!inputActive && g_wValidP) ? g_wP : N::RelPitch();
-    if (wy) { g_wH = Wrap180(baseH + cY);                            N::SetRelHeading(g_wH); g_wValidH = true; }
-    if (wp) { g_wP = std::clamp(baseP + cP, -89.f, 89.f);            N::SetRelPitch(g_wP);   g_wValidP = true; }
+    if (wy) { g_wH = Wrap180(baseH + cY);                            N::SetRelHeading(g_wH); g_wValidH = true; ++g_dbgWrites; }
+    if (wp) { g_wP = std::clamp(baseP + cP, -89.f, 89.f);            N::SetRelPitch(g_wP);   g_wValidP = true; ++g_dbgWrites; }
     if (inputActive) g_wValidH = g_wValidP = false;                   // your input moves the camera: take the real angle next time
     g_expYaw   = wy ? Wrap180(yaw + cY) : yaw;
     g_expPitch = wp ? std::clamp(pitch + cP, -89.f, 89.f) : pitch;
@@ -541,6 +582,7 @@ static void Update() {
         g_inS1 += (rawH - g_inS1) * alpha;
         g_inS2 += (g_inS1 - g_inS2) * alpha;
         N::CtrlSet(1, g_inS2);                              // the game turns the camera with this next frame
+        ++g_dbgInject;
         // does the game really turn the camera by what we inject? compare the camera movement with what we injected 1 / 2 frames ago
         if (g_havePrevYawInj) {
             float mv = Wrap180(yaw - g_prevYawInj);
@@ -556,7 +598,7 @@ static void Update() {
             float r2 = (g_ixx2 > 0.05f) ? (g_ixy2 / g_ixx2) / kRefY : 0.f;
             bool ok = (r1 > 0.5f && r1 < 1.6f) || (r2 > 0.5f && r2 < 1.6f);
             g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
-            Log("input smoothing check: src=%d ratio(1 frame)=%.2f ratio(2 frames)=%.2f -> %s", g_src, r1, r2, ok ? "ok" : "FAILED, using camera mode");
+            if (!ok || g_dbgChk++ < 5) Log("input smoothing check: src=%d ratio(1 frame)=%.2f ratio(2 frames)=%.2f -> %s", g_src, r1, r2, ok ? "ok" : "FAILED, using camera mode");
             if (!ok) { g_inpMode = 2; ResetSmoothing(); }   // the game ignores / doubles our input: back to the old smoothing
         }
     } else { g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false; }
@@ -569,6 +611,7 @@ static void DrawMenu() {
     float total = 0.045f + rowH * ROW_COUNT + 0.08f;
     N::DrawRect(x + w / 2, y + total / 2, w, total, 0, 0, 0, 170);
     N::Text("CAMERA OVERHAUL", x + 0.01f, y + 0.005f, 0.45f, 255, 255, 255);
+    N::Text(kBuild, x + 0.13f, y + 0.012f, 0.20f, 160, 160, 160);
 
     for (int row = 0; row < ROW_COUNT; ++row) {
         float ry = y + 0.045f + row * rowH;
@@ -609,6 +652,7 @@ static void DrawMenu() {
 // ---------------------------------------------------------------- entry
 static void ScriptMain() {
     LoadIni();
+    Log("loaded build %s | smoothing %s %d%% | InputSmoothing=%d FeedForward=%d WriteThreshold=%.4f", kBuild, g_fx[FX_SMOOTH].on ? "on" : "off", g_fx[FX_SMOOTH].pct, g_inputSmoothing, g_feedFwd, g_writeEps);
     while (true) {
         Update();
         DrawMenu();
