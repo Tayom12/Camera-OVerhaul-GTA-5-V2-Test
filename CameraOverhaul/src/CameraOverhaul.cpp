@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
 #include "natives.h"
 #include "main.h"
 
@@ -48,6 +49,7 @@ namespace N {
     inline float RelPitch()             { return CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH(); }
     inline void  SetRelHeading(float h) { CAM::SET_GAMEPLAY_CAM_RELATIVE_HEADING(h); }
     inline void  SetRelPitch(float p)   { CAM::SET_GAMEPLAY_CAM_RELATIVE_PITCH(p, 1.0f); }
+    inline float CtrlRaw(int c) { return invoke<float>(0x11E65974A982637CULL, 0, c); }          // GET_DISABLED_CONTROL_NORMAL
     inline void  CtrlSet(int c, float v) { invoke<Void>(0xE8A25867FBA3B05EULL, 0, c, v); }   // SET_CONTROL_VALUE_NEXT_FRAME
     inline void  ShakeStart(char* t, float a) { CAM::SHAKE_GAMEPLAY_CAM(t, a); }
     inline void  ShakeAmp(float a)      { CAM::SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(a); }
@@ -75,6 +77,15 @@ struct Effect { bool on; int pct; };
 
 static HMODULE g_module;
 static char    g_iniPath[MAX_PATH];
+static char    g_logPath[MAX_PATH];
+static int     g_logLines = 0;
+static void Log(const char* fmt, ...) {          // small diagnostic log next to the ini (mode changes only, max 60 lines)
+    if (g_logLines >= 60 || !g_logPath[0]) return;
+    FILE* fp = nullptr;
+    if (fopen_s(&fp, g_logPath, "a") != 0 || !fp) return;
+    va_list ap; va_start(ap, fmt); vfprintf(fp, fmt, ap); va_end(ap);
+    fputc('\n', fp); fclose(fp); ++g_logLines;
+}
 static Effect  g_fx[FX_COUNT] = { {true, 40}, {true, 50}, {true, 50} };
 static const char* kSection[FX_COUNT] = { "Smoothing", "Sway", "HeadBobbing" };
 static const char* kName[FX_COUNT]    = { "Camera Smoothing", "Camera Sway", "Head Bobbing" };
@@ -105,6 +116,8 @@ static void LoadIni() {
     GetModuleFileNameA(g_module, g_iniPath, MAX_PATH);
     char* dot = strrchr(g_iniPath, '.');
     if (dot) strcpy_s(dot, g_iniPath + MAX_PATH - dot, ".ini");
+    strcpy_s(g_logPath, g_iniPath);
+    { char* d2 = strrchr(g_logPath, '.'); if (d2) strcpy_s(d2, g_logPath + MAX_PATH - d2, ".log"); }
 
     g_menuKey = GetPrivateProfileIntA("General", "MenuKeyVK", VK_F10, g_iniPath);
     for (int i = 0; i < FX_COUNT; ++i) {
@@ -224,10 +237,14 @@ static int   g_valGood = 0, g_valBad = 0;
 static float g_inS1 = 0.f, g_inS2 = 0.f, g_vPrev1 = 0.f, g_vPrev2 = 0.f, g_prevYawInj = 0.f;
 static float g_ixy1 = 0.f, g_ixx1 = 0.f, g_ixy2 = 0.f, g_ixx2 = 0.f;
 static bool  g_havePrevYawInj = false, g_prevUseRel = false;
-static float g_vehTransit = 0.f;
+static float g_vehTransit = 0.f, g_noHoldTimer = 0.f;
+static int   g_src = 0, g_fbCount = 0, g_hwCount = 0;        // raw look source: 0 = look-right/left-only controls, 1 = disabled-control read
+static float g_wH = 0.f, g_wP = 0.f, g_wAge = 0.f;           // what we last wrote ourselves (never re-read: the getter may contain the shake)
+static bool  g_wValidH = false, g_wValidP = false;
 
 static void ResetSmoothing() {
     g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false;
+    g_wValidH = g_wValidP = false;
     g_havePrev = false;
     g_holdYaw = g_holdPitch = g_hold2Yaw = g_hold2Pitch = 0.f;
     g_carryYaw = g_carryPitch = 0.f;
@@ -331,8 +348,10 @@ static void Update() {
         float rate = (g_haveDist && dt > 0.004f) ? (dist - g_prevDist) / dt : 0.f;
         g_prevDist = dist; g_haveDist = true;
         g_distRate += (rate - g_distRate) * std::min(1.f, dt * 12.f);
-        bool zooming = fabsf(g_distRate) > (inVeh ? 3.0f : 1.5f);
-        bool gfx = !fp && (zooming || g_vehTransit > 2.5f || (g_vehTransit > 0.f && fabsf(g_distRate) > 0.4f) ||
+        if (g_stateInit && (fp != g_prevFp || view != g_prevView)) g_noHoldTimer = 1.5f;   // view switch: smoothing should resume at once
+        else if (g_noHoldTimer > 0.f) g_noHoldTimer -= dt;
+        bool zooming = g_noHoldTimer <= 0.f && fabsf(g_distRate) > (inVeh ? 3.0f : 1.5f);
+        bool gfx = !fp && (zooming || g_vehTransit > 2.5f || (g_vehTransit > 0.f && g_noHoldTimer <= 0.f && fabsf(g_distRate) > 0.4f) ||
                            (!inVeh && (PED::IS_PED_JUMPING(ped) != 0 || N::Falling(ped) || (sprintTP && !g_smoothSprint))));
         if (gfx) g_gameFxHold = 0.35f; else if (g_gameFxHold > 0.f) g_gameFxHold -= dt;
     }
@@ -412,12 +431,12 @@ static void Update() {
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     Vector3 rot = N::CamRot();
-    // vehicle: the world angle also moves with the vehicle; sway on: the world angle also contains the shake -> use angles relative to the ped / vehicle
-    bool useRel = inVeh || (fp && g_shaking);
+    // vehicle: the world angle also moves with the vehicle -> use angles relative to the vehicle
+    bool useRel = inVeh;
     if (useRel != g_prevUseRel) { g_prevUseRel = useRel; g_havePrev = false; g_havePrevYawInj = false; }
     float yaw = useRel ? N::RelHeading() : rot.z, pitch = useRel ? N::RelPitch() : rot.x;
     float ctrlY = N::CtrlNorm(1), ctrlP = N::CtrlNorm(2);               // look input of THIS frame (the camera has not moved with it yet)
-    bool pinFP = fp && !inVeh && g_bobAmp > 0.f;                         // first person on foot: the camera only moves with your input
+    bool pinFP = fp && !inVeh && g_bobAmp > 0.f && !g_shaking;           // first person on foot: the camera only moves with your input
 
     // ---- input smoothing: feed the game a smoothed look value instead of writing to the camera. A camera write makes the game
     // treat the frame as a camera cut (motion blur + QuantV effects switch off, zoom blends snap); a changed input does not.
@@ -426,10 +445,14 @@ static void Update() {
         if (fabsf(rawLR - ctrlY) < 0.3f * fabsf(ctrlY) + 0.02f) ++g_valGood; else ++g_valBad;
         float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
         if (g_valGood >= 40 && g_valGood >= g_valBad * 9 && fabsf(kref) > 0.01f) {
-            g_inpMode = 1; ResetSmoothing(); g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
-        } else if (g_valBad >= 40 && g_valBad * 9 > g_valGood) g_inpMode = 2;
+            g_src = 0; g_inpMode = 1; ResetSmoothing(); g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f; g_fbCount = g_hwCount = 0;
+            Log("input smoothing: using the look-left/right-only controls (good=%d bad=%d kref=%.3f)", g_valGood, g_valBad, kref);
+        } else if (g_valBad >= 40 && g_valBad * 9 > g_valGood && fabsf(kref) > 0.01f) {
+            g_src = 1; g_inpMode = 3; ResetSmoothing(); g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f; g_fbCount = g_hwCount = 0;
+            Log("look-left/right-only controls do not follow the mouse (good=%d bad=%d): trying the disabled-control read", g_valGood, g_valBad);
+        }
     }
-    const bool injectOk = g_inputSmoothing && g_inpMode == 1;
+    const bool injectOk = g_inputSmoothing && (g_inpMode == 1 || g_inpMode == 3);
     const float kRefY = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
     const bool injectNow = injectOk && smoothActive;
 
@@ -485,8 +508,15 @@ static void Update() {
     float cY = corrYaw + g_carryYaw, cP = corrPitch + g_carryPitch;
     float eps = bobbing ? 0.002f : g_writeEps;
     bool wy = fabsf(cY) > eps, wp = fabsf(cP) > eps;   // only touch what is needed
-    if (wy) N::SetRelHeading(Wrap180(N::RelHeading() + cY));
-    if (wp) N::SetRelPitch(std::clamp(N::RelPitch() + cP, -89.f, 89.f));
+    // The angle getters may contain the camera shake (sway). Writing "getter + correction" every frame would bake the shake into
+    // the camera and make it drift (sway + head bob together). So when only we move the camera, continue from what we wrote last.
+    g_wAge += dt;
+    if (g_wAge > 1.0f) { g_wValidH = g_wValidP = false; g_wAge = 0.f; }
+    float baseH = (!inputActive && g_wValidH) ? g_wH : N::RelHeading();
+    float baseP = (!inputActive && g_wValidP) ? g_wP : N::RelPitch();
+    if (wy) { g_wH = Wrap180(baseH + cY);                            N::SetRelHeading(g_wH); g_wValidH = true; }
+    if (wp) { g_wP = std::clamp(baseP + cP, -89.f, 89.f);            N::SetRelPitch(g_wP);   g_wValidP = true; }
+    if (inputActive) g_wValidH = g_wValidP = false;                   // your input moves the camera: take the real angle next time
     g_expYaw   = wy ? Wrap180(yaw + cY) : yaw;
     g_expPitch = wp ? std::clamp(pitch + cP, -89.f, 89.f) : pitch;
     g_carryYaw   = wy ? 0.f : cY;
@@ -496,7 +526,19 @@ static void Update() {
     if (injectNow && smoothActive) {
         float kk    = fx.smPct / 100.f;
         float alpha = 1.f - expf(-dt / (powf(kk, 1.6f) * g_maxLagSec + 0.001f));
-        g_inS1 += (rawLR - g_inS1) * alpha;
+        float rawH = (g_src == 0) ? rawLR : std::clamp(N::CtrlRaw(1), -1.f, 1.f);
+        // is the raw source really your hardware, or does it just return what we injected last frame?
+        if (fabsf(g_vPrev1) > 0.05f) {
+            float dd = fabsf(rawH - g_vPrev1);
+            if (dd < 1e-4f) ++g_fbCount; else if (dd > 0.02f) ++g_hwCount;
+        }
+        if (g_fbCount >= 6 && g_hwCount < 3) {
+            g_inpMode = 2; ResetSmoothing(); g_fbCount = g_hwCount = 0;
+            Log("input smoothing unavailable: the raw source %d only returns our own injected value", g_src);
+            return;
+        }
+        if (g_inpMode == 3 && g_hwCount >= 6 && g_fbCount < 3) { g_inpMode = 1; Log("input smoothing: disabled-control read works"); }
+        g_inS1 += (rawH - g_inS1) * alpha;
         g_inS2 += (g_inS1 - g_inS2) * alpha;
         N::CtrlSet(1, g_inS2);                              // the game turns the camera with this next frame
         // does the game really turn the camera by what we inject? compare the camera movement with what we injected 1 / 2 frames ago
@@ -514,6 +556,7 @@ static void Update() {
             float r2 = (g_ixx2 > 0.05f) ? (g_ixy2 / g_ixx2) / kRefY : 0.f;
             bool ok = (r1 > 0.5f && r1 < 1.6f) || (r2 > 0.5f && r2 < 1.6f);
             g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f;
+            Log("input smoothing check: src=%d ratio(1 frame)=%.2f ratio(2 frames)=%.2f -> %s", g_src, r1, r2, ok ? "ok" : "FAILED, using camera mode");
             if (!ok) { g_inpMode = 2; ResetSmoothing(); }   // the game ignores / doubles our input: back to the old smoothing
         }
     } else { g_inS1 = g_inS2 = 0.f; g_vPrev1 = g_vPrev2 = 0.f; g_havePrevYawInj = false; }
@@ -557,7 +600,7 @@ static void DrawMenu() {
     N::Text(GetTickCount() < g_savedMsgUntil ? "Saved to ini" : "Num5 on/off   Num0 save   F10 close",
             x + 0.01f, fy + 0.02f, 0.22f, 200, 200, 200);
     N::Text(!g_inputSmoothing ? "Smoothing: camera mode (old)" :
-            g_inpMode == 1 ? "Smoothing: input mode (keeps blur)" :
+            (g_inpMode == 1 || g_inpMode == 3) ? "Smoothing: input mode (keeps blur)" :
             g_inpMode == 2 ? "Smoothing: camera mode (input mode unavailable)" :
                              "Smoothing: testing input source - move the mouse",
             x + 0.01f, fy + 0.04f, 0.22f, 255, 220, 120);
