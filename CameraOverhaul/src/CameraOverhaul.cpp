@@ -551,10 +551,11 @@ static void Update() {
     // The angle getters may contain the camera shake (sway). Writing "getter + correction" every frame would bake the shake into
     // the camera and make it drift (sway + head bob together). So when only we move the camera, continue from what we wrote last.
     g_wAge += dt;
-    if (g_wAge > 0.3f) { g_wValidP = false; g_wAge = 0.f; }
     float curP  = N::RelPitch();
     float baseH = N::RelHeading();                                    // heading: always the real angle
-    float baseP = (!inputActive && g_wValidP && fabsf(curP - g_wP) < 1.5f) ? g_wP : curP;   // pitch: our own value unless the game moved it by itself
+    // pitch: follow the real angle only slowly (no jumps), so a shake contained in the getter is not baked into the camera
+    float baseP = curP;
+    if (!inputActive && g_wValidP && fabsf(curP - g_wP) < 3.0f) baseP = g_wP + (curP - g_wP) * std::min(1.f, dt / 0.8f);
     if (wy) { g_wH = Wrap180(baseH + cY);                            N::SetRelHeading(g_wH); g_wValidH = true; }
     if (wp) { g_wP = std::clamp(baseP + cP, -89.f, 89.f);            N::SetRelPitch(g_wP);   g_wValidP = true; }
     if (inputActive) g_wValidH = g_wValidP = false;                   // your input moves the camera: take the real angle next time
