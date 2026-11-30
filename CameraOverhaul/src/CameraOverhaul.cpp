@@ -258,7 +258,7 @@ static const int kSrcOrder[NSRC] = { 2, 3, 4, 5, 0, 1 };                       /
 static int PickSource() {
     for (int k = 0; k < NSRC; ++k) {
         int i = kSrcOrder[k];
-        if (!g_sDead[i] && g_sGood[i] >= 30 && g_sGood[i] >= g_sBad[i] * 9) return i;
+        if (!g_sDead[i] && g_sGood[i] >= 15 && g_sGood[i] >= g_sBad[i] * 9) return i;
     }
     return -1;
 }
@@ -463,6 +463,7 @@ static void Update() {
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
     if (g_method == 1 && g_inpMode != 1) smoothActive = false;   // "input only": never fall back to writing the camera
+    if (g_method == 0 && g_inputSmoothing && g_inpMode == 0) smoothActive = false;   // still testing the input sources: do not write the camera meanwhile (that is what removes the blur)
     Vector3 rot = N::CamRot();
     // vehicle: the world angle also moves with the vehicle -> use angles relative to the vehicle
     bool useRel = inVeh;
@@ -478,7 +479,7 @@ static void Update() {
             if (fabsf(SrcVal(i) - ctrlY) < 0.3f * fabsf(ctrlY) + 0.006f) ++g_sGood[i]; else ++g_sBad[i];
         ++g_valN;
         float kref = (g_sxxY > 1e-3f) ? g_sxyY / g_sxxY : 0.f;
-        if (g_valN >= 40 && fabsf(kref) > 0.01f) {
+        if (g_valN >= 20 && fabsf(kref) > 0.01f) {
             int pick = PickSource();
             if (pick >= 0) {
                 g_src = pick; g_inpMode = 1; ResetSmoothing(); g_ixy1 = g_ixx1 = g_ixy2 = g_ixx2 = 0.f; g_fbCount = g_hwCount = 0;
@@ -653,7 +654,7 @@ static void DrawMenu() {
     if (!g_inputSmoothing)                     strcpy_s(st, "Smoothing: camera mode (old)");
     else if (g_inpMode == 1 || g_inpMode == 3) sprintf_s(st, "Smoothing: input mode (keeps blur), source %d", g_src);
     else if (g_inpMode == 2)                   strcpy_s(st, "Smoothing: camera mode (input mode unavailable)");
-    else                                       sprintf_s(st, "Smoothing: testing input source - move the mouse (%d/40)", g_valN);
+    else                                       sprintf_s(st, "Smoothing: testing - move the mouse LEFT and RIGHT (%d/20)", g_valN);
     N::Text(st, x + 0.01f, fy + 0.04f, 0.22f, 255, 220, 120);
 }
 
