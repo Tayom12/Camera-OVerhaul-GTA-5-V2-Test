@@ -94,7 +94,6 @@ static const int kShakeCount = (int)(sizeof(kShakeTypes) / sizeof(kShakeTypes[0]
 static int   g_menuKey      = VK_F10;
 static int   g_smoothPitch  = 0;       // compatible mode: also smooth up/down (can drift)
 static int   g_smoothSprint = 0;       // compatible mode: keep smoothing while sprinting in third person
-static float g_blurBoost = 0.f;          // ini: MotionBlurBoost (experimental, 0 = off)
 static int   g_inputSmoothing = 1;      // 1 = smooth the look INPUT (no camera writes, keeps motion blur + QuantV), 0 = old camera nudging
 static float g_maxLagSec    = 0.30f;   // smoothing time constant per stage at 100% (2 stages)
 static int   g_fpEffects    = 1;       // smoothing + bobbing in first person (0 = leave first person untouched)
@@ -133,7 +132,6 @@ static void LoadIni() {
     };
     g_maxLagSec    = f("SmoothingMaxLagSeconds", g_maxLagSec);
     g_inputSmoothing = GetPrivateProfileIntA("Tuning", "InputSmoothing", 1, g_iniPath);
-    g_blurBoost = f("MotionBlurBoost", g_blurBoost);
     g_fpEffects    = GetPrivateProfileIntA("Tuning", "FirstPersonEffects", 1, g_iniPath);
     g_smoothPitch  = GetPrivateProfileIntA("Tuning", "SmoothPitch", 0, g_iniPath);
     g_smoothSprint = GetPrivateProfileIntA("Tuning", "SmoothWhileSprinting", 0, g_iniPath);
@@ -464,10 +462,6 @@ static void Update() {
     if (g_cooldown > 0.f || (sprintTP && !g_smoothSprint) || fpOff || (g_gameFxHold > 0.f && !(g_inputSmoothing && g_inpMode == 1))) { ResetSmoothing(); return; }
 
     bool smoothActive = fx.smPct > 0 && !aiming && !ragdoll;
-    if (g_blurBoost > 0.f && smoothActive) {                         // experimental: ask the gameplay camera for more motion blur this frame
-        invoke<Void>(0x487A82C650EB7799ULL, g_blurBoost);            // SET_GAMEPLAY_CAM_MOTION_BLUR_SCALING_THIS_UPDATE
-        invoke<Void>(0x0225778816FDC28CULL, 1.0f);                   // SET_GAMEPLAY_CAM_MAX_MOTION_BLUR_STRENGTH_THIS_UPDATE
-    }
     if (g_method == 1 && g_inpMode != 1) smoothActive = false;   // "input only": never fall back to writing the camera
     Vector3 rot = N::CamRot();
     // vehicle: the world angle also moves with the vehicle -> use angles relative to the vehicle
@@ -551,11 +545,9 @@ static void Update() {
     // The angle getters may contain the camera shake (sway). Writing "getter + correction" every frame would bake the shake into
     // the camera and make it drift (sway + head bob together). So when only we move the camera, continue from what we wrote last.
     g_wAge += dt;
-    float curP  = N::RelPitch();
-    float baseH = N::RelHeading();                                    // heading: always the real angle
-    // pitch: follow the real angle only slowly (no jumps), so a shake contained in the getter is not baked into the camera
-    float baseP = curP;
-    if (!inputActive && g_wValidP && fabsf(curP - g_wP) < 3.0f) baseP = g_wP + (curP - g_wP) * std::min(1.f, dt / 0.8f);
+    if (g_wAge > 1.0f) { g_wValidH = g_wValidP = false; g_wAge = 0.f; }
+    float baseH = (!inputActive && g_wValidH) ? g_wH : N::RelHeading();
+    float baseP = (!inputActive && g_wValidP) ? g_wP : N::RelPitch();
     if (wy) { g_wH = Wrap180(baseH + cY);                            N::SetRelHeading(g_wH); g_wValidH = true; }
     if (wp) { g_wP = std::clamp(baseP + cP, -89.f, 89.f);            N::SetRelPitch(g_wP);   g_wValidP = true; }
     if (inputActive) g_wValidH = g_wValidP = false;                   // your input moves the camera: take the real angle next time
@@ -589,7 +581,8 @@ static void Update() {
         if (g_inpMode == 3 && g_hwCount >= 6 && g_fbCount < 3) { g_inpMode = 1; Log("input smoothing: disabled-control read works"); }
         g_inS1 += (rawH - g_inS1) * alpha;
         g_inS2 += (g_inS1 - g_inS2) * alpha;
-        const float inj = g_inS2;
+        static bool flip = false; flip = !flip;
+        const float inj = probation ? g_inS2 * (flip ? 0.7f : 1.3f) : g_inS2;
         N::CtrlSet(1, inj);                                 // the game turns the camera with this next frame
         // does the game really turn the camera by what we inject? compare the camera movement with what we injected 1 / 2 frames ago
         if (g_havePrevYawInj) {
