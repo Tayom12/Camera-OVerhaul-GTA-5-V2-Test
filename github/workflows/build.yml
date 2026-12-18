@@ -1,0 +1,26 @@
+name: Build CameraOverhaul ASI
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check SDK files
+        shell: pwsh
+        run: |
+          if (!(Test-Path "sdk/inc/main.h")) { throw "Missing sdk/inc/main.h" }
+          if (!(Test-Path "sdk/inc/natives.h")) { throw "Missing sdk/inc/natives.h" }
+          if (!(Test-Path "sdk/lib/ScriptHookV.lib")) { throw "Missing sdk/lib/ScriptHookV.lib" }
+      - name: Build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          cl /nologo /LD /EHsc /O2 /MT /std:c++17 /I"sdk/inc" "src/CameraOverhaul.cpp" /link /OUT:"out/CameraOverhaul.asi" "sdk/lib/ScriptHookV.lib"
+          Copy-Item "CameraOverhaul.ini" "out/CameraOverhaul.ini"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CameraOverhaul-ASI
+          path: out/*
